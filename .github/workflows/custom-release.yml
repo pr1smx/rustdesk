@@ -104,14 +104,20 @@ jobs:
           print("Resolved build metadata:", outputs)
           PY
 
+      - name: Setup Python 3.12
+        if: steps.meta.outputs.has_update_signing_keys == 'true'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
       - name: Validate Ed25519 update signing keys
         if: steps.meta.outputs.has_update_signing_keys == 'true'
         env:
           RUSTDESK_UPDATE_ED25519_SEED: ${{ secrets.RUSTDESK_UPDATE_ED25519_SEED }}
           RUSTDESK_UPDATE_ED25519_PUBLIC_KEY: ${{ vars.RUSTDESK_UPDATE_ED25519_PUBLIC_KEY }}
         run: |
-          python3 -m pip install --only-binary=:all: --require-hashes -r res/update/update_metadata_requirements.txt
-          python3 res/update/generate_update_metadata.py check-keys
+          python -m pip install --only-binary=:all: --require-hashes -r res/update/update_metadata_requirements.txt
+          python res/update/generate_update_metadata.py check-keys
 
   generate-bridge:
     needs: [prepare]
@@ -977,6 +983,12 @@ jobs:
       - name: List collected artifacts
         run: ls -lh ./artifacts/
 
+      - name: Setup Python 3.12
+        if: env.HAS_SIGNING_KEYS == 'true'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
       - name: Sign and verify update metadata (Windows & macOS)
         if: env.HAS_SIGNING_KEYS == 'true'
         env:
@@ -985,7 +997,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m pip install --only-binary=:all: --require-hashes -r res/update/update_metadata_requirements.txt
+          python -m pip install --only-binary=:all: --require-hashes -r res/update/update_metadata_requirements.txt
 
           SIGN_ARGS=()
           VERIFY_ARGS=()
@@ -1007,7 +1019,7 @@ jobs:
             exit 0
           fi
 
-          python3 res/update/generate_update_metadata.py sign \
+          python res/update/generate_update_metadata.py sign \
             "${SIGN_ARGS[@]}" \
             --version "$VERSION" \
             --release-id "$TAG_NAME" \
@@ -1017,7 +1029,7 @@ jobs:
             --metadata-out ./artifacts/rustdesk-update.json \
             --signature-out ./artifacts/rustdesk-update.json.sig
 
-          python3 res/update/generate_update_metadata.py verify \
+          python res/update/generate_update_metadata.py verify \
             --metadata ./artifacts/rustdesk-update.json \
             --signature ./artifacts/rustdesk-update.json.sig \
             "${VERIFY_ARGS[@]}" \
