@@ -16,13 +16,16 @@ const EMBEDDED_SERVERS_JSON: &str =
     include_str!(concat!(env!("OUT_DIR"), "/custom_servers_embedded.json"));
 
 const OPTION_AUTO_SWITCH: &str = "custom-server-auto-switch";
+const OPTION_PROFILES_JSON: &str = "custom-server-profiles-json";
 const DEFAULT_PROBE_TIMEOUT_MS: u64 = 1800;
 const DEFAULT_FAILOVER_COOLDOWN_SECS: u64 = 8;
 const PROBE_CACHE_TTL_SECS: u64 = 15;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerProfile {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub id_server: String,
@@ -128,6 +131,39 @@ pub fn normalize_host_port(raw: &str, default_port: u16) -> String {
     }
 }
 
+fn sanitize_config(mut cfg: ServerProfilesConfig) -> ServerProfilesConfig {
+    let mut cleaned = Vec::new();
+    for (idx, mut p) in cfg.profiles.into_iter().enumerate() {
+        p.id_server = p.id_server.trim().to_owned();
+        p.relay_server = p.relay_server.trim().to_owned();
+        p.api_server = p.api_server.trim().to_owned();
+        p.key = p.key.trim().to_owned();
+        p.name = p.name.trim().to_owned();
+        p.id = p.id.trim().to_owned();
+        if p.id_server.is_empty() {
+            continue;
+        }
+        if p.id.is_empty() {
+            p.id = format!("net{}", idx + 1);
+        }
+        if p.name.is_empty() {
+            p.name = format!("网络{}", idx + 1);
+        }
+        // Ensure unique IDs
+        let base_id = p.id.clone();
+        let mut suffix = 2usize;
+        while cleaned.iter().any(|existing: &ServerProfile| existing.id == p.id) {
+            p.id = format!("{base_id}_{suffix}");
+            suffix += 1;
+        }
+        cleaned.push(p);
+    }
+    cfg.profiles = cleaned;
+    cfg.probe_timeout_ms = cfg.probe_timeout_ms.clamp(300, 10_000);
+    cfg.failover_cooldown_secs = cfg.failover_cooldown_secs.clamp(3, 300);
+    cfg
+}
+
 fn external_override_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -141,12 +177,13 @@ fn external_override_paths() -> Vec<PathBuf> {
     paths
 }
 
-pub fn load_config() -> ServerProfilesConfig {
+fn load_config_with_option_json(option_json: &str) -> ServerProfilesConfig {
+    // 1. Runtime external servers.json file (if present next to exe or in config dir)
     for path in external_override_paths() {
         if let Ok(content) = std::fs::read_to_string(&path) {
             match serde_json::from_str::<ServerProfilesConfig>(&content) {
-                Ok(mut cfg) => {
-                    cfg.profiles.retain(|p| p.is_configured());
+                Ok(cfg) => {
+                    let cfg = sanitize_config(cfg);
                     if !cfg.profiles.is_empty() {
                         return cfg;
                     }
@@ -158,11 +195,19 @@ pub fn load_config() -> ServerProfilesConfig {
         }
     }
 
-    match serde_json::from_str::<ServerProfilesConfig>(EMBEDDED_SERVERS_JSON) {
-        Ok(mut cfg) => {
-            cfg.profiles.retain(|p| p.is_configured());
-            cfg
+    // 2. GUI-configured profiles persisted in RustDesk shared Config options (synced over IPC)
+    if !option_json.trim().is_empty() {
+        match serde_json::from_str::<ServerProfilesConfig>(option_json) {
+            Ok(cfg) => return sanitize_config(cfg),
+            Err(err) => {
+                log::warn!("Failed to parse GUI custom-server-profiles-json: {}", err);
+            }
         }
+    }
+
+    // 3. Compile-time embedded defaults (custom_servers.json / CUSTOM_SERVERS_JSON)
+    match serde_json::from_str::<ServerProfilesConfig>(EMBEDDED_SERVERS_JSON) {
+        Ok(cfg) => sanitize_config(cfg),
         Err(err) => {
             log::warn!("Failed to parse embedded custom_servers.json: {}", err);
             ServerProfilesConfig::default()
@@ -170,13 +215,32 @@ pub fn load_config() -> ServerProfilesConfig {
     }
 }
 
-pub fn is_auto_switch_enabled(cfg: &ServerProfilesConfig) -> bool {
-    let opt = Config::get_option(OPTION_AUTO_SWITCH);
-    match opt.as_str() {
+pub fn load_config() -> ServerProfilesConfig {
+    let option_json = Config::get_option(OPTION_PROFILES_JSON);
+    load_config_with_option_json(&option_json)
+}
+
+pub fn load_config_for_ui() -> ServerProfilesConfig {
+    let option_json = crate::ui_interface::get_option(OPTION_PROFILES_JSON);
+    load_config_with_option_json(&option_json)
+}
+
+fn parse_auto_switch_flag(opt: &str, default_val: bool) -> bool {
+    match opt {
         "N" | "n" | "0" | "false" => false,
         "Y" | "y" | "1" | "true" => true,
-        _ => cfg.auto_switch_enabled,
+        _ => default_val,
     }
+}
+
+pub fn is_auto_switch_enabled(cfg: &ServerProfilesConfig) -> bool {
+    let opt = Config::get_option(OPTION_AUTO_SWITCH);
+    parse_auto_switch_flag(opt.as_str(), cfg.auto_switch_enabled)
+}
+
+pub fn is_auto_switch_enabled_for_ui(cfg: &ServerProfilesConfig) -> bool {
+    let opt = crate::ui_interface::get_option(OPTION_AUTO_SWITCH);
+    parse_auto_switch_flag(opt.as_str(), cfg.auto_switch_enabled)
 }
 
 pub fn match_active_profile_id(
@@ -257,6 +321,13 @@ pub fn probe_profiles_concurrently(
         cache.updated_at = Some(Instant::now());
     }
     out
+}
+
+fn clear_probe_cache() {
+    if let Ok(mut cache) = PROBE_CACHE.lock() {
+        cache.results.clear();
+        cache.updated_at = None;
+    }
 }
 
 fn get_or_refresh_probe_results(
@@ -407,17 +478,92 @@ pub fn maybe_auto_failover_on_disconnect() -> bool {
     false
 }
 
+/// Returns the full editable `ServerProfilesConfig` JSON (including key and api_server)
+/// for the Flutter GUI management dialog (`main_get_common("server-profiles-config")`).
+pub fn get_profiles_config_json() -> String {
+    let mut cfg = load_config_for_ui();
+    cfg.auto_switch_enabled = is_auto_switch_enabled_for_ui(&cfg);
+    serde_json::to_string(&cfg)
+        .unwrap_or_else(|_| r#"{"auto_switch_enabled":true,"profiles":[]}"#.to_owned())
+}
+
+/// Saves GUI-edited server profiles into RustDesk's shared Config options (automatically synced
+/// via IPC to the Windows/macOS/Linux background service), and activates a reachable profile
+/// immediately if no valid server is currently active.
+pub fn save_profiles_config_from_ui(raw_json: &str) -> ResultType<()> {
+    let parsed: ServerProfilesConfig = serde_json::from_str(raw_json)?;
+    let cfg = sanitize_config(parsed);
+    let serialized = serde_json::to_string(&cfg)?;
+
+    let options_json = crate::ui_interface::get_options();
+    let mut map: HashMap<String, String> =
+        serde_json::from_str(&options_json).unwrap_or_default();
+    map.insert(OPTION_PROFILES_JSON.to_owned(), serialized);
+    map.insert(
+        OPTION_AUTO_SWITCH.to_owned(),
+        if cfg.auto_switch_enabled {
+            "Y".to_owned()
+        } else {
+            "N".to_owned()
+        },
+    );
+
+    if !cfg.profiles.is_empty() {
+        let cur_id = map
+            .get("custom-rendezvous-server")
+            .cloned()
+            .unwrap_or_default();
+        let cur_key = map.get("key").cloned().unwrap_or_default();
+        let matched_id = match_active_profile_id(&cfg.profiles, &cur_id, &cur_key);
+        if matched_id.is_empty() {
+            let results = probe_profiles_concurrently(&cfg.profiles, cfg.probe_timeout_ms);
+            if let Some(best) = pick_best_reachable_profile(&cfg.profiles, &results, None) {
+                write_profile_into_options(&mut map, best);
+            } else if let Some(first) = cfg.profiles.first() {
+                write_profile_into_options(&mut map, first);
+            }
+        } else if let Some(active_profile) = cfg.profiles.iter().find(|p| p.id == matched_id) {
+            // Keep relay/api/key in sync if the user edited the currently active profile
+            write_profile_into_options(&mut map, active_profile);
+        }
+    }
+
+    clear_probe_cache();
+    crate::ui_interface::try_set_options(map)?;
+
+    #[cfg(target_os = "android")]
+    crate::rendezvous_mediator::RendezvousMediator::restart();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    crate::common::test_rendezvous_server();
+
+    Ok(())
+}
+
+/// Clears GUI-saved profiles so the client falls back to compile-time embedded defaults (if any).
+pub fn reset_profiles_config_from_ui() -> ResultType<()> {
+    let options_json = crate::ui_interface::get_options();
+    let mut map: HashMap<String, String> =
+        serde_json::from_str(&options_json).unwrap_or_default();
+    map.remove(OPTION_PROFILES_JSON);
+    map.remove(OPTION_AUTO_SWITCH);
+    clear_probe_cache();
+    crate::ui_interface::try_set_options(map)?;
+    Ok(())
+}
+
 /// Builds JSON payload for Flutter UI (`main_get_common("server-profiles-status" | "server-profiles-probe")`).
 pub fn get_profiles_status_json(force_probe: bool) -> String {
-    let cfg = load_config();
-    let auto_switch = is_auto_switch_enabled(&cfg);
+    let cfg = load_config_for_ui();
+    let auto_switch = is_auto_switch_enabled_for_ui(&cfg);
     if cfg.profiles.is_empty() {
         return serde_json::to_string(&ProfilesStatusPayload {
             active_id: String::new(),
             auto_switch_enabled: auto_switch,
             profiles: Vec::new(),
         })
-        .unwrap_or_else(|_| r#"{"active_id":"","auto_switch_enabled":true,"profiles":[]}"#.to_owned());
+        .unwrap_or_else(|_| {
+            r#"{"active_id":"","auto_switch_enabled":true,"profiles":[]}"#.to_owned()
+        });
     }
 
     let current_id_server = crate::ui_interface::get_option("custom-rendezvous-server");
@@ -453,7 +599,7 @@ pub fn get_profiles_status_json(force_probe: bool) -> String {
 /// Switches profile from the Flutter UI process, forwarding via IPC to the Windows/macOS/Linux
 /// background service and restarting `RendezvousMediator`.
 pub fn switch_profile_from_ui(profile_id: &str) -> ResultType<bool> {
-    let cfg = load_config();
+    let cfg = load_config_for_ui();
     let Some(profile) = cfg.profiles.iter().find(|p| p.id == profile_id) else {
         hbb_common::bail!("Unknown server profile id: {}", profile_id);
     };
@@ -506,6 +652,48 @@ mod tests {
         );
         assert_eq!(normalize_host_port("::1", 21116), "[::1]:21116");
         assert_eq!(normalize_host_port("[::1]:21116", 21116), "[::1]:21116");
+    }
+
+    #[test]
+    fn sanitize_config_generates_defaults_and_dedups_ids() {
+        let raw = ServerProfilesConfig {
+            auto_switch_enabled: true,
+            probe_timeout_ms: 100,
+            failover_cooldown_secs: 1,
+            profiles: vec![
+                ServerProfile {
+                    id: "".into(),
+                    name: "".into(),
+                    id_server: "10.0.0.1".into(),
+                    relay_server: "".into(),
+                    api_server: "".into(),
+                    key: "k1".into(),
+                },
+                ServerProfile {
+                    id: "net1".into(),
+                    name: "B网".into(),
+                    id_server: "10.0.0.2".into(),
+                    relay_server: "".into(),
+                    api_server: "".into(),
+                    key: "k2".into(),
+                },
+                ServerProfile {
+                    id: "empty".into(),
+                    name: "空行".into(),
+                    id_server: "   ".into(),
+                    relay_server: "".into(),
+                    api_server: "".into(),
+                    key: "".into(),
+                },
+            ],
+        };
+        let cleaned = sanitize_config(raw);
+        assert_eq!(cleaned.probe_timeout_ms, 300);
+        assert_eq!(cleaned.failover_cooldown_secs, 3);
+        assert_eq!(cleaned.profiles.len(), 2);
+        assert_eq!(cleaned.profiles[0].id, "net1");
+        assert_eq!(cleaned.profiles[0].name, "网络1");
+        assert_eq!(cleaned.profiles[1].id, "net1_2");
     }
 
     #[test]

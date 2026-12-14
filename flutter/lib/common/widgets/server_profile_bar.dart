@@ -42,6 +42,46 @@ class ServerProfileItem {
   }
 }
 
+class _EditableProfile {
+  String id;
+  final TextEditingController nameCtrl;
+  final TextEditingController idServerCtrl;
+  final TextEditingController relayServerCtrl;
+  final TextEditingController keyCtrl;
+  final TextEditingController apiServerCtrl;
+  bool obscureKey = true;
+
+  _EditableProfile({
+    required this.id,
+    String name = '',
+    String idServer = '',
+    String relayServer = '',
+    String key = '',
+    String apiServer = '',
+  })  : nameCtrl = TextEditingController(text: name),
+        idServerCtrl = TextEditingController(text: idServer),
+        relayServerCtrl = TextEditingController(text: relayServer),
+        keyCtrl = TextEditingController(text: key),
+        apiServerCtrl = TextEditingController(text: apiServer);
+
+  void dispose() {
+    nameCtrl.dispose();
+    idServerCtrl.dispose();
+    relayServerCtrl.dispose();
+    keyCtrl.dispose();
+    apiServerCtrl.dispose();
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': nameCtrl.text.trim(),
+        'id_server': idServerCtrl.text.trim(),
+        'relay_server': relayServerCtrl.text.trim(),
+        'api_server': apiServerCtrl.text.trim(),
+        'key': keyCtrl.text.trim(),
+      };
+}
+
 class ServerProfileController extends GetxController {
   static ServerProfileController get instance {
     if (Get.isRegistered<ServerProfileController>()) {
@@ -105,6 +145,8 @@ class ServerProfileController extends GetxController {
                   ServerProfileItem.fromJson(Map<String, dynamic>.from(e)))
               .toList(),
         );
+      } else {
+        profiles.clear();
       }
     } catch (e) {
       debugPrint('Failed to load server profiles status: $e');
@@ -113,6 +155,34 @@ class ServerProfileController extends GetxController {
         isProbing.value = false;
       }
     }
+  }
+
+  Future<Map<String, dynamic>> loadEditableConfig() async {
+    if (isWeb) return {};
+    try {
+      final raw = await bind.mainGetCommon(key: 'server-profiles-config');
+      if (raw.isEmpty || raw.startsWith('error:')) return {};
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) return decoded;
+    } catch (e) {
+      debugPrint('Failed to load editable server config: $e');
+    }
+    return {};
+  }
+
+  Future<void> saveEditableConfig(Map<String, dynamic> payload) async {
+    if (isWeb) return;
+    await bind.mainSetCommon(
+      key: 'server-profiles-save',
+      value: jsonEncode(payload),
+    );
+    await refreshStatus(forceProbe: true);
+  }
+
+  Future<void> resetToBuiltinConfig() async {
+    if (isWeb) return;
+    await bind.mainSetCommon(key: 'server-profiles-reset', value: '');
+    await refreshStatus(forceProbe: true);
   }
 
   Future<bool> switchProfile(String profileId) async {
@@ -233,6 +303,15 @@ Future<void> ensureServerProfileForPeer(
       .ensureProfileBeforeConnect(context, peerId);
 }
 
+Future<void> showServerProfilesConfigDialog(BuildContext context) async {
+  if (isWeb) return;
+  await showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => const _ServerProfilesConfigDialog(),
+  );
+}
+
 Color _profileBadgeColor(int index) {
   const palette = <Color>[
     Color(0xFF1976D2),
@@ -254,12 +333,10 @@ class ServerProfileBar extends StatelessWidget {
     final ctrl = ServerProfileController.instance;
 
     return Obx(() {
-      if (ctrl.profiles.isEmpty) {
-        return const SizedBox.shrink();
-      }
       final theme = Theme.of(context);
       final isDark = theme.brightness == Brightness.dark;
       final primary = theme.colorScheme.primary;
+      final hasProfiles = ctrl.profiles.isNotEmpty;
 
       return Container(
         margin: const EdgeInsets.only(top: 10, right: 12),
@@ -281,80 +358,134 @@ class ServerProfileBar extends StatelessWidget {
               color: theme.textTheme.bodySmall?.color,
             ),
             const SizedBox(width: 6),
-            Expanded(
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: [
-                    for (int i = 0; i < ctrl.profiles.length; i++)
-                      _buildProfileChip(
-                        context,
-                        ctrl,
-                        ctrl.profiles[i],
-                        i,
-                        primary,
-                        isDark,
-                      ),
-                  ],
+            if (!hasProfiles) ...[
+              Expanded(
+                child: Text(
+                  '多网络线路：未配置',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: theme.textTheme.bodySmall?.color,
+                  ),
+                  overflow: TextOverflow.ellipsis,
                 ),
               ),
-            ),
-            const SizedBox(width: 4),
-            Tooltip(
-              message: ctrl.autoSwitchEnabled.value
-                  ? '断线自动切换可达线路：已开启（点击关闭）'
-                  : '断线自动切换可达线路：已关闭（点击开启）',
-              child: InkWell(
+              InkWell(
                 borderRadius: BorderRadius.circular(6),
-                onTap: ctrl.toggleAutoSwitch,
+                onTap: () => showServerProfilesConfigDialog(context),
                 child: Container(
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                      const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
                   decoration: BoxDecoration(
-                    color: ctrl.autoSwitchEnabled.value
-                        ? primary.withAlpha(28)
-                        : Colors.transparent,
+                    color: primary.withAlpha(28),
                     borderRadius: BorderRadius.circular(6),
-                    border: Border.all(
-                      color: ctrl.autoSwitchEnabled.value
-                          ? primary.withAlpha(130)
-                          : theme.dividerColor,
-                    ),
+                    border: Border.all(color: primary.withAlpha(140)),
                   ),
-                  child: Text(
-                    ctrl.autoSwitchEnabled.value ? '自动' : '手动',
-                    style: TextStyle(
-                      fontSize: 11,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.tune, size: 13, color: primary),
+                      const SizedBox(width: 4),
+                      Text(
+                        '配置三台服务器',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w500,
+                          color: primary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ] else ...[
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (int i = 0; i < ctrl.profiles.length; i++)
+                        _buildProfileChip(
+                          context,
+                          ctrl,
+                          ctrl.profiles[i],
+                          i,
+                          primary,
+                          isDark,
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 4),
+              Tooltip(
+                message: ctrl.autoSwitchEnabled.value
+                    ? '断线自动切换可达线路：已开启（点击关闭）'
+                    : '断线自动切换可达线路：已关闭（点击开启）',
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: ctrl.toggleAutoSwitch,
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                    decoration: BoxDecoration(
                       color: ctrl.autoSwitchEnabled.value
-                          ? primary
-                          : theme.textTheme.bodySmall?.color,
+                          ? primary.withAlpha(28)
+                          : Colors.transparent,
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(
+                        color: ctrl.autoSwitchEnabled.value
+                            ? primary.withAlpha(130)
+                            : theme.dividerColor,
+                      ),
+                    ),
+                    child: Text(
+                      ctrl.autoSwitchEnabled.value ? '自动' : '手动',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: ctrl.autoSwitchEnabled.value
+                            ? primary
+                            : theme.textTheme.bodySmall?.color,
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-            const SizedBox(width: 2),
-            Tooltip(
-              message: '重新探测全部服务器连通性与延迟',
-              child: SizedBox(
-                width: 26,
-                height: 26,
-                child: IconButton(
-                  padding: EdgeInsets.zero,
-                  iconSize: 15,
-                  onPressed: ctrl.isProbing.value
-                      ? null
-                      : () => ctrl.refreshStatus(forceProbe: true),
-                  icon: ctrl.isProbing.value
-                      ? const SizedBox(
-                          width: 12,
-                          height: 12,
-                          child: CircularProgressIndicator(strokeWidth: 1.8),
-                        )
-                      : const Icon(Icons.refresh),
+              const SizedBox(width: 2),
+              Tooltip(
+                message: '重新探测全部服务器连通性与延迟',
+                child: SizedBox(
+                  width: 26,
+                  height: 26,
+                  child: IconButton(
+                    padding: EdgeInsets.zero,
+                    iconSize: 15,
+                    onPressed: ctrl.isProbing.value
+                        ? null
+                        : () => ctrl.refreshStatus(forceProbe: true),
+                    icon: ctrl.isProbing.value
+                        ? const SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: CircularProgressIndicator(strokeWidth: 1.8),
+                          )
+                        : const Icon(Icons.refresh),
+                  ),
                 ),
               ),
-            ),
+              Tooltip(
+                message: '管理 / 配置多线路服务器',
+                child: SizedBox(
+                  width: 26,
+                  height: 26,
+                  child: IconButton(
+                    padding: EdgeInsets.zero,
+                    iconSize: 15,
+                    onPressed: () => showServerProfilesConfigDialog(context),
+                    icon: const Icon(Icons.settings_outlined),
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
       );
@@ -446,6 +577,368 @@ class ServerProfileBar extends StatelessWidget {
   }
 }
 
+class _ServerProfilesConfigDialog extends StatefulWidget {
+  const _ServerProfilesConfigDialog({Key? key}) : super(key: key);
+
+  @override
+  State<_ServerProfilesConfigDialog> createState() =>
+      _ServerProfilesConfigDialogState();
+}
+
+class _ServerProfilesConfigDialogState
+    extends State<_ServerProfilesConfigDialog> {
+  final List<_EditableProfile> _items = [];
+  bool _loading = true;
+  bool _saving = false;
+  bool _autoSwitch = true;
+  int _probeTimeoutMs = 1800;
+  int _cooldownSecs = 8;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final data = await ServerProfileController.instance.loadEditableConfig();
+    if (!mounted) return;
+    _autoSwitch = data['auto_switch_enabled'] != false;
+    if (data['probe_timeout_ms'] is int) {
+      _probeTimeoutMs = data['probe_timeout_ms'] as int;
+    }
+    if (data['failover_cooldown_secs'] is int) {
+      _cooldownSecs = data['failover_cooldown_secs'] as int;
+    }
+
+    final rawList = data['profiles'];
+    if (rawList is List && rawList.isNotEmpty) {
+      for (int i = 0; i < rawList.length; i++) {
+        final m = Map<String, dynamic>.from(rawList[i] as Map);
+        _items.add(_EditableProfile(
+          id: (m['id'] ?? 'net${i + 1}').toString(),
+          name: (m['name'] ?? '网络${i + 1}').toString(),
+          idServer: (m['id_server'] ?? '').toString(),
+          relayServer: (m['relay_server'] ?? '').toString(),
+          key: (m['key'] ?? '').toString(),
+          apiServer: (m['api_server'] ?? '').toString(),
+        ));
+      }
+    } else {
+      for (int i = 1; i <= 3; i++) {
+        _items.add(_EditableProfile(id: 'net$i', name: '网络$i'));
+      }
+    }
+
+    setState(() {
+      _loading = false;
+    });
+  }
+
+  @override
+  void dispose() {
+    for (final item in _items) {
+      item.dispose();
+    }
+    super.dispose();
+  }
+
+  void _addProfile() {
+    final next = _items.length + 1;
+    setState(() {
+      _items.add(_EditableProfile(id: 'net$next', name: '网络$next'));
+    });
+  }
+
+  void _removeProfile(int index) {
+    setState(() {
+      final removed = _items.removeAt(index);
+      removed.dispose();
+    });
+  }
+
+  Future<void> _save() async {
+    setState(() => _saving = true);
+    try {
+      final payload = {
+        'auto_switch_enabled': _autoSwitch,
+        'probe_timeout_ms': _probeTimeoutMs,
+        'failover_cooldown_secs': _cooldownSecs,
+        'profiles': _items
+            .where((e) => e.idServerCtrl.text.trim().isNotEmpty)
+            .map((e) => e.toJson())
+            .toList(),
+      };
+      await ServerProfileController.instance.saveEditableConfig(payload);
+      if (mounted) {
+        Navigator.of(context).pop();
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(content: Text('保存失败：$e')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _saving = false);
+      }
+    }
+  }
+
+  Future<void> _resetDefaults() async {
+    setState(() => _saving = true);
+    try {
+      await ServerProfileController.instance.resetToBuiltinConfig();
+      if (mounted) {
+        Navigator.of(context).pop();
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _saving = false);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final screenWidth = MediaQuery.of(context).size.width;
+    final dialogWidth = screenWidth > 680 ? 580.0 : screenWidth * 0.92;
+
+    return AlertDialog(
+      titlePadding: const EdgeInsets.fromLTRB(20, 16, 14, 8),
+      contentPadding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+      actionsPadding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+      title: Row(
+        children: [
+          const Icon(Icons.hub_outlined, size: 20),
+          const SizedBox(width: 8),
+          const Expanded(
+            child: Text(
+              '多网络服务器配置',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
+          ),
+          IconButton(
+            tooltip: '关闭',
+            iconSize: 18,
+            onPressed: _saving ? null : () => Navigator.of(context).pop(),
+            icon: const Icon(Icons.close),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: dialogWidth,
+        height: 430,
+        child: _loading
+            ? const Center(child: CircularProgressIndicator())
+            : Column(
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '断线时自动探测并切换到当前网络可达的服务器',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: theme.textTheme.bodySmall?.color,
+                          ),
+                        ),
+                      ),
+                      Switch(
+                        value: _autoSwitch,
+                        onChanged: _saving
+                            ? null
+                            : (v) => setState(() => _autoSwitch = v),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 12),
+                  Expanded(
+                    child: ListView.builder(
+                      itemCount: _items.length,
+                      itemBuilder: (context, index) {
+                        final item = _items[index];
+                        final accent = _profileBadgeColor(index);
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 10),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: isDark
+                                ? Colors.white.withAlpha(10)
+                                : Colors.black.withAlpha(6),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: theme.dividerColor.withAlpha(130),
+                            ),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 6, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: accent.withAlpha(32),
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                    child: Text(
+                                      '#${index + 1}',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                        color: accent,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: TextField(
+                                      controller: item.nameCtrl,
+                                      style: const TextStyle(fontSize: 13),
+                                      decoration: const InputDecoration(
+                                        isDense: true,
+                                        labelText: '线路名称',
+                                        hintText: '例如：公司内网 / 机房A',
+                                        border: OutlineInputBorder(),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  IconButton(
+                                    tooltip: '删除此线路',
+                                    iconSize: 18,
+                                    onPressed: _saving
+                                        ? null
+                                        : () => _removeProfile(index),
+                                    icon: const Icon(Icons.delete_outline),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 8),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: TextField(
+                                      controller: item.idServerCtrl,
+                                      style: const TextStyle(fontSize: 12.5),
+                                      decoration: const InputDecoration(
+                                        isDense: true,
+                                        labelText: 'ID 服务器 *',
+                                        hintText: 'IP或域名:21116',
+                                        border: OutlineInputBorder(),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: TextField(
+                                      controller: item.relayServerCtrl,
+                                      style: const TextStyle(fontSize: 12.5),
+                                      decoration: const InputDecoration(
+                                        isDense: true,
+                                        labelText: '中继服务器 (Relay)',
+                                        hintText: '可选，如 IP:21117',
+                                        border: OutlineInputBorder(),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 8),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    flex: 3,
+                                    child: TextField(
+                                      controller: item.keyCtrl,
+                                      obscureText: item.obscureKey,
+                                      style: const TextStyle(fontSize: 12.5),
+                                      decoration: InputDecoration(
+                                        isDense: true,
+                                        labelText: 'Key（公钥）',
+                                        hintText: '服务端 id_ed25519.pub',
+                                        border: const OutlineInputBorder(),
+                                        suffixIcon: IconButton(
+                                          iconSize: 16,
+                                          onPressed: () {
+                                            setState(() {
+                                              item.obscureKey =
+                                                  !item.obscureKey;
+                                            });
+                                          },
+                                          icon: Icon(
+                                            item.obscureKey
+                                                ? Icons.visibility_outlined
+                                                : Icons.visibility_off_outlined,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    flex: 2,
+                                    child: TextField(
+                                      controller: item.apiServerCtrl,
+                                      style: const TextStyle(fontSize: 12.5),
+                                      decoration: const InputDecoration(
+                                        isDense: true,
+                                        labelText: 'API 服务器',
+                                        hintText: '可选，留空即可',
+                                        border: OutlineInputBorder(),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: _saving ? null : _addProfile,
+                      icon: const Icon(Icons.add, size: 16),
+                      label: const Text('添加服务器线路', style: TextStyle(fontSize: 12.5)),
+                    ),
+                  ),
+                ],
+              ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : _resetDefaults,
+          child: const Text('恢复内置默认'),
+        ),
+        const SizedBox(width: 8),
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        ElevatedButton.icon(
+          onPressed: _saving ? null : _save,
+          icon: _saving
+              ? const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.check, size: 16),
+          label: const Text('保存并立即探测'),
+        ),
+      ],
+    );
+  }
+}
+
 class ServerProfileBadge extends StatelessWidget {
   final String peerId;
 
@@ -457,7 +950,6 @@ class ServerProfileBadge extends StatelessWidget {
     final ctrl = ServerProfileController.instance;
 
     return Obx(() {
-      // Subscribe to profiles list and tag updates
       if (ctrl.peerTagVersion.value < 0 || ctrl.profiles.isEmpty) {
         return const SizedBox.shrink();
       }

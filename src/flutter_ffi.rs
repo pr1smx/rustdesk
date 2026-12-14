@@ -2827,6 +2827,8 @@ pub fn main_get_common(key: String) -> String {
             crate::server_profiles::get_profiles_status_json(false)
         } else if key == "server-profiles-probe" {
             crate::server_profiles::get_profiles_status_json(true)
+        } else if key == "server-profiles-config" {
+            crate::server_profiles::get_profiles_config_json()
         } else {
             "".to_owned()
         }
@@ -2886,6 +2888,18 @@ pub fn main_set_common(_key: String, _value: String) {
     if _key == "server-profile-auto-switch" {
         let enabled = matches!(_value.as_str(), "Y" | "y" | "1" | "true");
         crate::server_profiles::set_auto_switch_from_ui(enabled);
+        return;
+    }
+    if _key == "server-profiles-save" {
+        if let Err(err) = crate::server_profiles::save_profiles_config_from_ui(&_value) {
+            log::error!("Failed to save server profiles config: {}", err);
+        }
+        return;
+    }
+    if _key == "server-profiles-reset" {
+        if let Err(err) = crate::server_profiles::reset_profiles_config_from_ui() {
+            log::error!("Failed to reset server profiles config: {}", err);
+        }
         return;
     }
     #[cfg(target_os = "windows")]
