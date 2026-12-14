@@ -90,8 +90,96 @@ fn install_android_deps() {
     println!("cargo:rustc-link-lib=OpenSLES");
 }
 
+fn decode_base64_32(encoded: &str) -> Result<[u8; 32], String> {
+    let trimmed = encoded.trim();
+    let mut out = Vec::with_capacity(36);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in trimmed.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(format!("invalid base64 byte: {}", b as char)),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    if out.len() != 32 {
+        return Err(format!(
+            "CUSTOM_UPDATE_ED25519_PUBLIC_KEY must decode to 32 bytes, got {}",
+            out.len()
+        ));
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    Ok(arr)
+}
+
+fn gen_custom_build_config() {
+    println!("cargo:rerun-if-changed=custom_servers.json");
+    println!("cargo:rerun-if-env-changed=CUSTOM_SERVERS_JSON");
+    println!("cargo:rerun-if-env-changed=CUSTOM_UPDATE_GITHUB_REPO");
+    println!("cargo:rerun-if-env-changed=CUSTOM_UPDATE_ED25519_PUBLIC_KEY");
+
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+
+    // 1. Embedded multi-server profiles JSON
+    let servers_json = match std::env::var("CUSTOM_SERVERS_JSON") {
+        Ok(val) if !val.trim().is_empty() => val,
+        _ => std::fs::read_to_string("custom_servers.json")
+            .unwrap_or_else(|_| r#"{"auto_switch_enabled":true,"profiles":[]}"#.to_owned()),
+    };
+    std::fs::write(out_dir.join("custom_servers_embedded.json"), servers_json)
+        .expect("failed to write custom_servers_embedded.json");
+
+    // 2. Custom GitHub updater repo & Ed25519 public key
+    let (owner, repo) = match std::env::var("CUSTOM_UPDATE_GITHUB_REPO") {
+        Ok(val) if !val.trim().is_empty() => {
+            let trimmed = val.trim();
+            let mut parts = trimmed.split('/');
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(o), Some(r), None) if !o.is_empty() && !r.is_empty() => {
+                    (o.to_owned(), r.to_owned())
+                }
+                _ => panic!("CUSTOM_UPDATE_GITHUB_REPO must be formatted as 'owner/repo', got '{trimmed}'"),
+            }
+        }
+        _ => ("rustdesk".to_owned(), "rustdesk".to_owned()),
+    };
+
+    let default_pub_key: [u8; 32] = [
+        52, 214, 32, 65, 191, 134, 137, 75, 157, 74, 67, 221, 150, 161, 118, 215, 218, 35, 236,
+        156, 127, 120, 133, 156, 197, 141, 37, 22, 47, 106, 181, 177,
+    ];
+    let pub_key = match std::env::var("CUSTOM_UPDATE_ED25519_PUBLIC_KEY") {
+        Ok(val) if !val.trim().is_empty() => {
+            decode_base64_32(&val).expect("invalid CUSTOM_UPDATE_ED25519_PUBLIC_KEY")
+        }
+        _ => default_pub_key,
+    };
+
+    let generated = format!(
+        "pub(crate) const CUSTOM_UPDATE_GITHUB_OWNER: &str = {owner:?};\n\
+         pub(crate) const CUSTOM_UPDATE_GITHUB_REPO: &str = {repo:?};\n\
+         pub(crate) const CUSTOM_UPDATE_ED25519_PUBLIC_KEY: [u8; 32] = {pub_key:?};\n"
+    );
+    std::fs::write(out_dir.join("custom_update_config.rs"), generated)
+        .expect("failed to write custom_update_config.rs");
+}
+
 fn main() {
     hbb_common::gen_version();
+    gen_custom_build_config();
     install_android_deps();
     #[cfg(all(windows, feature = "inline"))]
     build_manifest();

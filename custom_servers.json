@@ -1,0 +1,31 @@
+{
+  "auto_switch_enabled": true,
+  "probe_timeout_ms": 1800,
+  "failover_cooldown_secs": 8,
+  "profiles": [
+    {
+      "id": "net1",
+      "name": "网络1",
+      "id_server": "",
+      "relay_server": "",
+      "api_server": "",
+      "key": ""
+    },
+    {
+      "id": "net2",
+      "name": "网络2",
+      "id_server": "",
+      "relay_server": "",
+      "api_server": "",
+      "key": ""
+    },
+    {
+      "id": "net3",
+      "name": "网络3",
+      "id_server": "",
+      "relay_server": "",
+      "api_server": "",
+      "key": ""
+    }
+  ]
+}

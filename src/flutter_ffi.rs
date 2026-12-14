@@ -2823,6 +2823,10 @@ pub fn main_get_common(key: String) -> String {
             {
                 "error:unsupported".to_owned()
             }
+        } else if key == "server-profiles-status" {
+            crate::server_profiles::get_profiles_status_json(false)
+        } else if key == "server-profiles-probe" {
+            crate::server_profiles::get_profiles_status_json(true)
         } else {
             "".to_owned()
         }
@@ -2840,9 +2844,12 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
         };
         return SyncReturn(response.to_string());
     }
-    // Metadata verification performs blocking network requests. Keep this key on
-    // the asynchronous FFI path to avoid blocking the calling Flutter isolate.
-    if key.starts_with("verified-download-url-") {
+    // Metadata verification and server probing perform blocking network requests.
+    // Keep these keys on the asynchronous FFI path to avoid blocking the calling Flutter isolate.
+    if key.starts_with("verified-download-url-")
+        || key == "server-profiles-status"
+        || key == "server-profiles-probe"
+    {
         return SyncReturn("error:unsupported".to_owned());
     }
     SyncReturn(main_get_common(key))
@@ -2870,6 +2877,17 @@ fn verified_update_artifact_for_release_page_url(
 }
 
 pub fn main_set_common(_key: String, _value: String) {
+    if _key == "server-profile-switch" {
+        if let Err(err) = crate::server_profiles::switch_profile_from_ui(&_value) {
+            log::error!("Failed to switch server profile '{}': {}", _value, err);
+        }
+        return;
+    }
+    if _key == "server-profile-auto-switch" {
+        let enabled = matches!(_value.as_str(), "Y" | "y" | "1" | "true");
+        crate::server_profiles::set_auto_switch_from_ui(enabled);
+        return;
+    }
     #[cfg(target_os = "windows")]
     if _key == "install-printer" && crate::platform::is_win_10_or_greater() {
         std::thread::spawn(move || {

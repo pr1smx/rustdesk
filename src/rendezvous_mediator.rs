@@ -344,6 +344,7 @@ impl RendezvousMediator {
         }
         scrap::codec::test_av1();
         *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
+        crate::server_profiles::ensure_initial_profile_selected();
         loop {
             let timeout = Arc::new(RwLock::new(CONNECT_TIMEOUT));
             let conn_start_time = Instant::now();
@@ -384,10 +385,19 @@ impl RendezvousMediator {
                 server.write().unwrap().close_connections();
             }
             Config::reset_online();
+            let switched_profile = if !MANUAL_RESTARTED.load(Ordering::SeqCst)
+                && !config::option2bool("stop-service", &Config::get_option("stop-service"))
+            {
+                tokio::task::spawn_blocking(crate::server_profiles::maybe_auto_failover_on_disconnect)
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
             let timeout = *timeout.read().unwrap();
             // Subscribe before checking the flag so a restart cannot miss the wait.
             let restarted = MANUAL_RESTART_NOTIFY.notified();
-            if !MANUAL_RESTARTED.load(Ordering::SeqCst) {
+            if !MANUAL_RESTARTED.load(Ordering::SeqCst) && !switched_profile {
                 let elapsed = conn_start_time.elapsed().as_millis() as u64;
                 if elapsed < timeout {
                     wait_for_retry(((timeout - elapsed) / 1000) as _, restarted).await;

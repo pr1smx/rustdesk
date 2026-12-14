@@ -1105,9 +1105,19 @@ pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String>
         bail!("Update URL has no path: {}", update_url);
     };
     let segments = segments.collect::<Vec<_>>();
+    let expected_owner = crate::custom_update::update_github_owner();
+    let expected_repo = crate::custom_update::update_github_repo();
     let release_id = match segments.as_slice() {
-        ["rustdesk", "rustdesk", "releases", "tag", release_id] => *release_id,
-        ["rustdesk", "rustdesk", "releases", "tag", release_id, ""] => *release_id,
+        [owner, repo, "releases", "tag", release_id]
+            if *owner == expected_owner && *repo == expected_repo =>
+        {
+            *release_id
+        }
+        [owner, repo, "releases", "tag", release_id, ""]
+            if *owner == expected_owner && *repo == expected_repo =>
+        {
+            *release_id
+        }
         _ => bail!(
             "Update URL is not a RustDesk release tag URL: {}",
             update_url
@@ -1186,6 +1196,15 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
 // Because the url is always `https://api.rustdesk.com/version/latest`.
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
+    if crate::custom_update::is_custom_github_updater() {
+        let result = crate::custom_update::fetch_custom_github_latest_release_response()
+            .await
+            .and_then(process_software_update_check_response);
+        if result.is_err() {
+            clear_software_update_url();
+        }
+        return result;
+    }
     let (request, url) =
         hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
     let proxy_conf = Config::get_socks();

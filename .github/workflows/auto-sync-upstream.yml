@@ -1,0 +1,151 @@
+name: Auto Sync Upstream & Release
+
+on:
+  schedule:
+    # Daily at 02:00 UTC (10:00 Beijing Time)
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      sync_mode:
+        description: 'Upstream target: latest-tag (stable release) or master'
+        required: false
+        default: 'latest-tag'
+        type: choice
+        options:
+          - latest-tag
+          - master
+      trigger_release:
+        description: 'Automatically tag & build release when upstream changes are merged'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync:
+    if: github.repository != 'rustdesk/rustdesk'
+    runs-on: ubuntu-22.04
+    outputs:
+      should_release: ${{ steps.merge.outputs.should_release }}
+      release_tag: ${{ steps.merge.outputs.release_tag }}
+      merged_ref: ${{ steps.merge.outputs.merged_ref }}
+    steps:
+      - name: Checkout fork default branch
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Sync with rustdesk/rustdesk
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_MODE: ${{ inputs.sync_mode || vars.UPSTREAM_SYNC_MODE || 'latest-tag' }}
+          TRIGGER_RELEASE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.trigger_release) || 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/rustdesk/rustdesk.git || git remote set-url upstream https://github.com/rustdesk/rustdesk.git
+          git fetch upstream --tags
+
+          if [ "$SYNC_MODE" = "master" ]; then
+            TARGET_REF="upstream/master"
+            TARGET_LABEL="upstream/master"
+          else
+            LATEST_TAG=$(git tag -l --sort=-v:refname | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
+            if [ -z "$LATEST_TAG" ]; then
+              TARGET_REF="upstream/master"
+              TARGET_LABEL="upstream/master"
+            else
+              TARGET_REF="$LATEST_TAG"
+              TARGET_LABEL="tag $LATEST_TAG"
+            fi
+          fi
+
+          echo "Target upstream ref: $TARGET_REF ($TARGET_LABEL)"
+
+          if git merge-base --is-ancestor "$TARGET_REF" HEAD; then
+            echo "Already up to date with $TARGET_LABEL."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! git merge --no-edit "$TARGET_REF"; then
+            CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+            git merge --abort || true
+            echo "::warning::Merge conflict while syncing $TARGET_LABEL: $CONFLICTS"
+
+            BODY=$(cat <<EOF
+          自动同步上游 \`rustdesk/rustdesk\`（目标：\`${TARGET_LABEL}\`）时发生代码冲突，已自动中止合并以保护当前分支。
+
+          **冲突文件：**
+          \`\`\`
+          ${CONFLICTS}
+          \`\`\`
+
+          **本地解决步骤：**
+          \`\`\`bash
+          git fetch upstream --tags
+          git merge ${TARGET_REF}
+          # 手动解决上述冲突后：
+          git commit
+          git push origin HEAD
+          \`\`\`
+          EOF
+          )
+            gh issue create \
+              --title "[Auto-Sync] 合并上游 ${TARGET_LABEL} 存在冲突" \
+              --body "$BODY" || true
+
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Ensure submodule pointer stays synced if upstream bumped libs/hbb_common
+          git push origin HEAD
+
+          VERSION=$(python3 -c '
+          import re
+          from pathlib import Path
+          m = re.search(r"^version\s*=\s*\"([^\"]+)\"", Path("Cargo.toml").read_text(), re.M)
+          print(m.group(1) if m else "")
+          ')
+
+          if [ "$TRIGGER_RELEASE" != "true" ] || [ -z "$VERSION" ]; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          TAG="v${VERSION}"
+          if git rev-parse "$TAG" >/dev/null 2>&1 || git rev-parse "$VERSION" >/dev/null 2>&1; then
+            # Version did not change (e.g. syncing upstream/master commits between releases).
+            # Bump patch segment so auto-update clients detect a strictly newer semver version.
+            IFS='.' read -r MAJ MIN PAT <<< "$VERSION"
+            NEXT_PAT=$((PAT + 1))
+            while git rev-parse "v${MAJ}.${MIN}.${NEXT_PAT}" >/dev/null 2>&1; do
+              NEXT_PAT=$((NEXT_PAT + 1))
+            done
+            TAG="v${MAJ}.${MIN}.${NEXT_PAT}"
+          fi
+
+          git tag -a "$TAG" -m "Auto sync upstream ${TARGET_LABEL}"
+          git push origin "$TAG"
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "merged_ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
+
+  build-and-release:
+    needs: [sync]
+    if: needs.sync.outputs.should_release == 'true'
+    uses: ./.github/workflows/custom-release.yml
+    secrets: inherit
+    with:
+      tag: ${{ needs.sync.outputs.release_tag }}
+      ref: ${{ needs.sync.outputs.merged_ref }}
