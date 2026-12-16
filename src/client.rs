@@ -5346,12 +5346,14 @@ pub mod peer_online {
     use hbb_common::{
         anyhow::bail,
         config::{Config, CONNECT_TIMEOUT, READ_TIMEOUT},
+        futures::future::join_all,
         log,
         rendezvous_proto::*,
         sleep,
         socket_client::connect_tcp,
-        ResultType, Stream,
+        ResultType,
     };
+    use std::collections::HashMap;
 
     pub async fn query_online_states<F: FnOnce(Vec<String>, Vec<String>)>(ids: Vec<String>, f: F) {
         let test = false;
@@ -5373,37 +5375,31 @@ pub mod peer_online {
         }
     }
 
-    async fn create_online_stream() -> ResultType<Stream> {
+    async fn resolve_active_online_server() -> ResultType<String> {
         let (rendezvous_server, _servers, _contained) =
             crate::get_rendezvous_server(READ_TIMEOUT).await;
-        let tmp: Vec<&str> = rendezvous_server.split(":").collect();
-        if tmp.len() != 2 {
-            bail!("Invalid server address: {}", rendezvous_server);
-        }
-        let port: u16 = tmp[1].parse()?;
-        if port == 0 {
-            bail!("Invalid server address: {}", rendezvous_server);
-        }
-        let online_server = format!("{}:{}", tmp[0], port - 1);
-        connect_tcp(online_server, CONNECT_TIMEOUT).await
+        crate::server_profiles::online_query_addr(&rendezvous_server)
+            .ok_or_else(|| hbb_common::anyhow::anyhow!("Invalid server address: {}", rendezvous_server))
     }
 
-    async fn query_online_states_(
-        ids: &Vec<String>,
+    async fn query_online_states_at(
+        online_server: String,
+        ids: &[String],
+        connect_timeout_ms: u64,
         timeout: std::time::Duration,
     ) -> ResultType<(Vec<String>, Vec<String>)> {
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_online_request(OnlineRequest {
             id: Config::get_id(),
-            peers: ids.clone(),
+            peers: ids.to_vec(),
             ..Default::default()
         });
 
-        let mut socket = match create_online_stream().await {
+        let mut socket = match connect_tcp(online_server, connect_timeout_ms).await {
             Ok(s) => s,
             Err(e) => {
                 log::debug!("Failed to create peers online stream, {e}");
-                return Ok((vec![], ids.clone()));
+                return Ok((vec![], ids.to_vec()));
             }
         };
         // TODO: Use long connections to avoid socket creation
@@ -5412,7 +5408,7 @@ pub mod peer_online {
         // An established connection was aborted by the software in your host machine. (os error 10053)
         if let Err(e) = socket.send(&msg_out).await {
             log::debug!("Failed to send peers online states query, {e}");
-            return Ok((vec![], ids.clone()));
+            return Ok((vec![], ids.to_vec()));
         }
         // Retry for 2 times to get the online response
         for _ in 0..2 {
@@ -5456,6 +5452,66 @@ pub mod peer_online {
         }
 
         bail!("Failed to query online states, no online response");
+    }
+
+    /// Concurrently queries `OnlineRequest` across all configured server profiles (ordered by
+    /// weight 0-9 descending) so peers on isolated servers show accurate online status and
+    /// automatically record their winning server profile.
+    pub async fn query_online_states_multi_server(
+        ids: &Vec<String>,
+        timeout: std::time::Duration,
+    ) -> ResultType<(Vec<String>, Vec<String>, HashMap<String, String>)> {
+        if ids.is_empty() {
+            return Ok((vec![], vec![], HashMap::new()));
+        }
+        let cfg = crate::server_profiles::load_config_for_ui();
+        let ordered = crate::server_profiles::ordered_profiles(&cfg.profiles);
+        let connect_timeout_ms = cfg.probe_timeout_ms.clamp(500, 2_500);
+        let read_timeout = timeout.min(std::time::Duration::from_millis(2_500));
+
+        let futs = ordered.into_iter().filter_map(|profile| {
+            let addr = crate::server_profiles::online_query_addr(&profile.id_server)?;
+            let profile_id = profile.id;
+            let ids_cloned = ids.clone();
+            Some(async move {
+                let onlines = match query_online_states_at(
+                    addr,
+                    &ids_cloned,
+                    connect_timeout_ms,
+                    read_timeout,
+                )
+                .await
+                {
+                    Ok((on, _)) => on,
+                    Err(e) => {
+                        log::debug!("query onlines for profile {}: {}", profile_id, e);
+                        Vec::new()
+                    }
+                };
+                (profile_id, onlines)
+            })
+        });
+
+        let per_server = join_all(futs).await;
+        let (onlines, offlines, discovered) =
+            crate::server_profiles::aggregate_multi_server_online_states(ids, &per_server);
+        crate::server_profiles::update_discovered_peer_profiles(&discovered);
+        Ok((onlines, offlines, discovered))
+    }
+
+    async fn query_online_states_(
+        ids: &Vec<String>,
+        timeout: std::time::Duration,
+    ) -> ResultType<(Vec<String>, Vec<String>)> {
+        if ids.is_empty() {
+            return Ok((vec![], vec![]));
+        }
+        if crate::server_profiles::load_config_for_ui().profiles.len() >= 2 {
+            let (onlines, offlines, _) = query_online_states_multi_server(ids, timeout).await?;
+            return Ok((onlines, offlines));
+        }
+        let online_server = resolve_active_online_server().await?;
+        query_online_states_at(online_server, ids, CONNECT_TIMEOUT, timeout).await
     }
 
     #[cfg(test)]

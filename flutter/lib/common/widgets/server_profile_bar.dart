@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
 
 const String kPeerServerProfileKey = 'server_profile_id';
+const String kMultiServerCodePrefix = 'rdm1:';
 
 class ServerProfileItem {
   final String id;
@@ -99,12 +101,17 @@ class ServerProfileController extends GetxController {
     return Get.put(ServerProfileController(), permanent: true);
   }
 
+  static const String _evtDiscovered = 'peer_server_profiles_updated';
+  static const String _evtProfileChanged = 'server_profile_changed';
+  static const String _evtHandlerName = 'ServerProfileController';
+
   final RxList<ServerProfileItem> profiles = <ServerProfileItem>[].obs;
   final RxString activeId = ''.obs;
   final RxBool autoSwitchEnabled = true.obs;
   final RxBool isProbing = false.obs;
   final RxBool isSwitching = false.obs;
   final RxInt peerTagVersion = 0.obs;
+  final RxMap<String, String> discoveredPeerProfiles = <String, String>{}.obs;
 
   Timer? _pollTimer;
   bool _initialized = false;
@@ -118,7 +125,28 @@ class ServerProfileController extends GetxController {
   void _initOnce() {
     if (_initialized || isWeb) return;
     _initialized = true;
+    platformFFI.registerEventHandler(
+      _evtDiscovered,
+      _evtHandlerName,
+      (evt) async {
+        _applyDiscoveredEvent(evt);
+      },
+      replace: true,
+    );
+    platformFFI.registerEventHandler(
+      _evtProfileChanged,
+      _evtHandlerName,
+      (evt) async {
+        final pid = (evt['profile_id'] ?? '').toString();
+        if (pid.isNotEmpty) {
+          activeId.value = pid;
+        }
+        refreshStatus(forceProbe: false);
+      },
+      replace: true,
+    );
     refreshStatus(forceProbe: true);
+    refreshDiscoveredPeers();
     _pollTimer = Timer.periodic(const Duration(seconds: 20), (_) {
       refreshStatus(forceProbe: false);
     });
@@ -127,7 +155,68 @@ class ServerProfileController extends GetxController {
   @override
   void onClose() {
     _pollTimer?.cancel();
+    if (!isWeb) {
+      platformFFI.unregisterEventHandler(_evtDiscovered, _evtHandlerName);
+      platformFFI.unregisterEventHandler(_evtProfileChanged, _evtHandlerName);
+    }
     super.onClose();
+  }
+
+  void _applyDiscoveredEvent(Map<String, dynamic> evt) {
+    final raw = evt['peers'];
+    Map<String, dynamic>? parsed;
+    if (raw is Map) {
+      parsed = Map<String, dynamic>.from(raw);
+    } else if (raw is String && raw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          parsed = Map<String, dynamic>.from(decoded);
+        }
+      } catch (_) {}
+    }
+    if (parsed == null) return;
+    final next = <String, String>{};
+    parsed.forEach((k, v) {
+      final pid = (v ?? '').toString().trim();
+      if (k.isNotEmpty && pid.isNotEmpty) {
+        next[k] = pid;
+      }
+    });
+    discoveredPeerProfiles.assignAll(next);
+    peerTagVersion.value++;
+  }
+
+  Future<void> refreshDiscoveredPeers() async {
+    if (isWeb) return;
+    try {
+      final raw = await bind.mainGetCommon(key: 'server-profiles-discovered');
+      if (raw.isEmpty || raw.startsWith('error:')) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        _applyDiscoveredEvent({'peers': decoded});
+      }
+    } catch (e) {
+      debugPrint('Failed to load discovered peer server profiles: $e');
+    }
+  }
+
+  Future<String> locatePeerProfile(String peerId) async {
+    if (isWeb || peerId.trim().isEmpty) return '';
+    try {
+      final raw = await bind.mainGetCommon(
+        key: 'server-profile-locate:${peerId.trim()}',
+      );
+      final found = raw.trim();
+      if (found.isNotEmpty && !found.startsWith('error:')) {
+        discoveredPeerProfiles[peerId] = found;
+        peerTagVersion.value++;
+        return found;
+      }
+    } catch (e) {
+      debugPrint('Failed to locate server profile for peer $peerId: $e');
+    }
+    return '';
   }
 
   Future<void> refreshStatus({bool forceProbe = false}) async {
@@ -185,21 +274,28 @@ class ServerProfileController extends GetxController {
       key: 'server-profiles-save',
       value: jsonEncode(payload),
     );
+    discoveredPeerProfiles.clear();
+    peerTagVersion.value++;
     await refreshStatus(forceProbe: true);
   }
 
   Future<void> resetToBuiltinConfig() async {
     if (isWeb) return;
     await bind.mainSetCommon(key: 'server-profiles-reset', value: '');
+    discoveredPeerProfiles.clear();
+    peerTagVersion.value++;
     await refreshStatus(forceProbe: true);
   }
 
-  Future<bool> switchProfile(String profileId) async {
+  Future<bool> switchProfile(String profileId, {bool manualPin = true}) async {
     if (isWeb || profileId.isEmpty) return false;
     if (isSwitching.value) return false;
     isSwitching.value = true;
     try {
-      await bind.mainSetCommon(key: 'server-profile-switch', value: profileId);
+      await bind.mainSetCommon(
+        key: manualPin ? 'server-profile-switch' : 'server-profile-switch-auto',
+        value: profileId,
+      );
       activeId.value = profileId;
       await refreshStatus(forceProbe: false);
       return true;
@@ -268,40 +364,60 @@ class ServerProfileController extends GetxController {
     if (profiles.isEmpty) {
       await refreshStatus(forceProbe: false);
     }
-    if (profiles.isEmpty) return;
+    if (profiles.length < 2) return;
 
+    // 1. Explicit manual per-peer binding takes highest precedence.
     final boundId = getPeerProfileId(peerId);
-    if (boundId.isEmpty) {
-      if (activeId.value.isNotEmpty) {
-        setPeerProfileId(peerId, activeId.value);
+    if (boundId.isNotEmpty) {
+      final boundTarget = findById(boundId);
+      if (boundTarget != null) {
+        if (boundId == activeId.value) return;
+        if (!boundTarget.reachable) {
+          await refreshStatus(forceProbe: true);
+          final refreshed = findById(boundId);
+          if (refreshed != null && !refreshed.reachable && context.mounted) {
+            final messenger = ScaffoldMessenger.maybeOf(context);
+            messenger?.hideCurrentSnackBar();
+            messenger?.showSnackBar(
+              SnackBar(
+                content: Text(
+                  '设备固定线路【${refreshed.name}】当前探测不可达，正在尝试切换连接...',
+                ),
+                duration: const Duration(seconds: 3),
+              ),
+            );
+          }
+        }
+        await switchProfile(boundId, manualPin: false);
+        await Future.delayed(const Duration(milliseconds: 350));
+        return;
       }
-      return;
     }
 
-    if (boundId == activeId.value) return;
+    // 2. Auto-locate across all configured servers (cached discovery first, live probe fallback).
+    String targetId = discoveredPeerProfiles[peerId] ?? '';
+    if (targetId.isEmpty || findById(targetId) == null) {
+      targetId = await locatePeerProfile(peerId);
+    }
+    if (targetId.isEmpty || targetId == activeId.value) return;
 
-    final target = findById(boundId);
+    final target = findById(targetId);
     if (target == null) return;
 
-    if (!target.reachable) {
-      await refreshStatus(forceProbe: true);
-      final refreshed = findById(boundId);
-      if (refreshed != null && !refreshed.reachable) {
+    final switched = await switchProfile(targetId, manualPin: false);
+    if (switched) {
+      if (context.mounted) {
         final messenger = ScaffoldMessenger.maybeOf(context);
         messenger?.hideCurrentSnackBar();
         messenger?.showSnackBar(
           SnackBar(
-            content: Text(
-              '设备所属线路【${refreshed.name}】当前探测不可达，正在尝试切换连接...',
-            ),
-            duration: const Duration(seconds: 3),
+            content: Text('已自动切换至【${target.name}】连接设备 $peerId'),
+            duration: const Duration(seconds: 2),
           ),
         );
       }
+      await Future.delayed(const Duration(milliseconds: 350));
     }
-
-    await switchProfile(boundId);
-    await Future.delayed(const Duration(milliseconds: 350));
   }
 }
 
@@ -623,6 +739,9 @@ class _ServerProfilesConfigDialogState
   bool _autoSwitch = true;
   int _probeTimeoutMs = 1800;
   int _cooldownSecs = 8;
+  String? _noticeText;
+  bool _noticeIsError = false;
+  Timer? _noticeTimer;
 
   @override
   void initState() {
@@ -676,10 +795,211 @@ class _ServerProfilesConfigDialogState
 
   @override
   void dispose() {
+    _noticeTimer?.cancel();
     for (final item in _items) {
       item.dispose();
     }
     super.dispose();
+  }
+
+  void _showNotice(String message, {bool isError = false}) {
+    _noticeTimer?.cancel();
+    if (!mounted) return;
+    setState(() {
+      _noticeText = message;
+      _noticeIsError = isError;
+    });
+    _noticeTimer = Timer(const Duration(seconds: 4), () {
+      if (mounted) {
+        setState(() {
+          _noticeText = null;
+        });
+      }
+    });
+  }
+
+  Future<void> _exportSingleProfile(_EditableProfile item, int index) async {
+    final idServer = item.idServerCtrl.text.trim();
+    if (idServer.isEmpty) {
+      _showNotice('第 #${index + 1} 条线路还没有填写 ID 服务器', isError: true);
+      return;
+    }
+    try {
+      final code = ServerConfig(
+        idServer: idServer,
+        relayServer: item.relayServerCtrl.text.trim(),
+        apiServer: item.apiServerCtrl.text.trim(),
+        key: item.keyCtrl.text.trim(),
+      ).encode();
+      await Clipboard.setData(ClipboardData(text: code));
+      final label = item.nameCtrl.text.trim().isEmpty
+          ? '#${index + 1}'
+          : item.nameCtrl.text.trim();
+      _showNotice('已复制【$label】单台服务器配置码（兼容 RustDesk 官方格式）');
+    } catch (e) {
+      _showNotice('导出失败：$e', isError: true);
+    }
+  }
+
+  Future<void> _importSingleProfile(_EditableProfile item, int index) async {
+    try {
+      final clip = await Clipboard.getData(Clipboard.kTextPlain);
+      final raw = clip?.text?.trim() ?? '';
+      if (raw.isEmpty) {
+        _showNotice('剪贴板为空，请先复制服务器配置码', isError: true);
+        return;
+      }
+      final decoded = ServerConfig.decode(raw);
+      if (decoded.idServer.trim().isEmpty &&
+          decoded.relayServer.trim().isEmpty &&
+          decoded.key.trim().isEmpty) {
+        _showNotice('未能解析出有效的服务器配置', isError: true);
+        return;
+      }
+      setState(() {
+        item.idServerCtrl.text = decoded.idServer.trim();
+        item.relayServerCtrl.text = decoded.relayServer.trim();
+        item.apiServerCtrl.text = decoded.apiServer.trim();
+        item.keyCtrl.text = decoded.key.trim();
+      });
+      final label = item.nameCtrl.text.trim().isEmpty
+          ? '#${index + 1}'
+          : item.nameCtrl.text.trim();
+      _showNotice('已从剪贴板导入到【$label】，记得点右下角保存');
+    } catch (_) {
+      _showNotice('剪贴板内容不是有效的 RustDesk 单台服务器配置码', isError: true);
+    }
+  }
+
+  Future<void> _exportAllProfiles() async {
+    final configured = _items
+        .where((e) => e.idServerCtrl.text.trim().isNotEmpty)
+        .map((e) => e.toJson())
+        .toList();
+    if (configured.isEmpty) {
+      _showNotice('当前没有已填写的服务器线路可导出', isError: true);
+      return;
+    }
+    try {
+      final payload = {
+        'auto_switch_enabled': _autoSwitch,
+        'probe_timeout_ms': _probeTimeoutMs,
+        'failover_cooldown_secs': _cooldownSecs,
+        'profiles': configured,
+      };
+      final encoded = base64UrlEncode(utf8.encode(jsonEncode(payload)));
+      await Clipboard.setData(
+        ClipboardData(text: '$kMultiServerCodePrefix$encoded'),
+      );
+      _showNotice('已复制全部 ${configured.length} 条服务器配置码到剪贴板');
+    } catch (e) {
+      _showNotice('导出全部失败：$e', isError: true);
+    }
+  }
+
+  Future<void> _importAllProfiles() async {
+    try {
+      final clip = await Clipboard.getData(Clipboard.kTextPlain);
+      final raw = clip?.text?.trim() ?? '';
+      if (raw.isEmpty) {
+        _showNotice('剪贴板为空，请先复制多服务器配置码', isError: true);
+        return;
+      }
+
+      Map<String, dynamic>? decodedMap;
+      if (raw.startsWith(kMultiServerCodePrefix)) {
+        final b64 = raw.substring(kMultiServerCodePrefix.length).trim();
+        final bytes = base64Url.decode(base64.normalize(b64));
+        final parsed = jsonDecode(utf8.decode(bytes));
+        if (parsed is Map) {
+          decodedMap = Map<String, dynamic>.from(parsed);
+        }
+      } else if (raw.startsWith('{')) {
+        final parsed = jsonDecode(raw);
+        if (parsed is Map && parsed['profiles'] is List) {
+          decodedMap = Map<String, dynamic>.from(parsed);
+        }
+      }
+
+      if (decodedMap != null && decodedMap['profiles'] is List) {
+        final Map<String, dynamic> importedMap = decodedMap;
+        final rawList = importedMap['profiles'] as List;
+        final nextItems = <_EditableProfile>[];
+        for (int i = 0; i < rawList.length; i++) {
+          if (rawList[i] is! Map) continue;
+          final m = Map<String, dynamic>.from(rawList[i] as Map);
+          final rawPriority = m['priority'] is int
+              ? m['priority'] as int
+              : int.tryParse('${m['priority'] ?? ''}') ?? 5;
+          nextItems.add(_EditableProfile(
+            id: (m['id'] ?? 'net${i + 1}').toString(),
+            priority: rawPriority.clamp(0, 9),
+            name: (m['name'] ?? '网络${i + 1}').toString(),
+            idServer: (m['id_server'] ?? '').toString(),
+            relayServer: (m['relay_server'] ?? '').toString(),
+            key: (m['key'] ?? '').toString(),
+            apiServer: (m['api_server'] ?? '').toString(),
+          ));
+        }
+        if (nextItems.isEmpty) {
+          _showNotice('配置码中没有包含任何服务器线路', isError: true);
+          return;
+        }
+        setState(() {
+          for (final old in _items) {
+            old.dispose();
+          }
+          _items
+            ..clear()
+            ..addAll(nextItems);
+          if (importedMap['auto_switch_enabled'] is bool) {
+            _autoSwitch = importedMap['auto_switch_enabled'] as bool;
+          }
+          if (importedMap['probe_timeout_ms'] is int) {
+            _probeTimeoutMs = importedMap['probe_timeout_ms'] as int;
+          }
+          if (importedMap['failover_cooldown_secs'] is int) {
+            _cooldownSecs = importedMap['failover_cooldown_secs'] as int;
+          }
+        });
+        _showNotice('已导入全部 ${nextItems.length} 条服务器线路，记得点右下角保存');
+        return;
+      }
+
+      // Fallback: if clipboard contains a single standard RustDesk config string,
+      // fill into the first empty slot or append as a new profile.
+      final single = ServerConfig.decode(raw);
+      if (single.idServer.trim().isNotEmpty) {
+        setState(() {
+          final emptyIdx =
+              _items.indexWhere((e) => e.idServerCtrl.text.trim().isEmpty);
+          if (emptyIdx >= 0) {
+            _items[emptyIdx].idServerCtrl.text = single.idServer.trim();
+            _items[emptyIdx].relayServerCtrl.text = single.relayServer.trim();
+            _items[emptyIdx].apiServerCtrl.text = single.apiServer.trim();
+            _items[emptyIdx].keyCtrl.text = single.key.trim();
+          } else {
+            final next = _items.length + 1;
+            _items.add(_EditableProfile(
+              id: 'net$next',
+              name: '网络$next',
+              priority: 5,
+              idServer: single.idServer.trim(),
+              relayServer: single.relayServer.trim(),
+              apiServer: single.apiServer.trim(),
+              key: single.key.trim(),
+            ));
+          }
+        });
+        _showNotice('检测到单台官方配置码，已自动填入线路列表，记得点右下角保存');
+        return;
+      }
+
+      _showNotice('剪贴板内容无法识别，请确认复制了完整配置码', isError: true);
+    } catch (_) {
+      _showNotice('剪贴板内容不是有效的配置码（支持 rdm1: 整套码 / JSON / 官方单台码）',
+          isError: true);
+    }
   }
 
   void _addProfile() {
@@ -804,6 +1124,62 @@ class _ServerProfilesConfigDialogState
                       ),
                     ],
                   ),
+                  Row(
+                    children: [
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 6),
+                        ),
+                        onPressed: _saving ? null : _importAllProfiles,
+                        icon: const Icon(Icons.content_paste_go, size: 14),
+                        label: const Text('导入全部配置码',
+                            style: TextStyle(fontSize: 12)),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 6),
+                        ),
+                        onPressed: _saving ? null : _exportAllProfiles,
+                        icon: const Icon(Icons.copy_all, size: 14),
+                        label: const Text('导出全部配置码',
+                            style: TextStyle(fontSize: 12)),
+                      ),
+                    ],
+                  ),
+                  if (_noticeText != null)
+                    Container(
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(top: 6),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: (_noticeIsError
+                                ? const Color(0xFFE04F5F)
+                                : const Color(0xFF32BEA6))
+                            .withAlpha(28),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: (_noticeIsError
+                                  ? const Color(0xFFE04F5F)
+                                  : const Color(0xFF32BEA6))
+                              .withAlpha(120),
+                        ),
+                      ),
+                      child: Text(
+                        _noticeText!,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: _noticeIsError
+                              ? const Color(0xFFE04F5F)
+                              : const Color(0xFF2E7D32),
+                        ),
+                      ),
+                    ),
                   const Divider(height: 12),
                   Expanded(
                     child: ListView.builder(
@@ -895,8 +1271,35 @@ class _ServerProfilesConfigDialogState
                                   ),
                                   const SizedBox(width: 2),
                                   IconButton(
+                                    tooltip: '从剪贴板导入此服务器配置码（兼容官方一行码）',
+                                    iconSize: 17,
+                                    constraints: const BoxConstraints(
+                                        minWidth: 30, minHeight: 30),
+                                    padding: EdgeInsets.zero,
+                                    onPressed: _saving
+                                        ? null
+                                        : () =>
+                                            _importSingleProfile(item, index),
+                                    icon: const Icon(Icons.content_paste),
+                                  ),
+                                  IconButton(
+                                    tooltip: '导出此服务器配置码到剪贴板（兼容官方一行码）',
+                                    iconSize: 17,
+                                    constraints: const BoxConstraints(
+                                        minWidth: 30, minHeight: 30),
+                                    padding: EdgeInsets.zero,
+                                    onPressed: _saving
+                                        ? null
+                                        : () =>
+                                            _exportSingleProfile(item, index),
+                                    icon: const Icon(Icons.content_copy),
+                                  ),
+                                  IconButton(
                                     tooltip: '删除此线路',
-                                    iconSize: 18,
+                                    iconSize: 17,
+                                    constraints: const BoxConstraints(
+                                        minWidth: 30, minHeight: 30),
+                                    padding: EdgeInsets.zero,
                                     onPressed: _saving
                                         ? null
                                         : () => _removeProfile(index),
@@ -1040,15 +1443,34 @@ class ServerProfileBadge extends StatelessWidget {
         return const SizedBox.shrink();
       }
 
-      final profileId = ctrl.getPeerProfileId(peerId);
-      if (profileId.isEmpty) return const SizedBox.shrink();
-      final idx = ctrl.indexOfId(profileId);
+      final boundId = ctrl.getPeerProfileId(peerId);
+      final discoveredId = ctrl.discoveredPeerProfiles[peerId] ?? '';
+      final isManual = boundId.isNotEmpty && ctrl.indexOfId(boundId) >= 0;
+      final effectiveId = isManual ? boundId : discoveredId;
+      if (effectiveId.isEmpty) return const SizedBox.shrink();
+
+      final idx = ctrl.indexOfId(effectiveId);
       if (idx < 0) return const SizedBox.shrink();
       final profile = ctrl.profiles[idx];
       final color = _profileBadgeColor(idx);
+      final discoveredProfile =
+          discoveredId.isNotEmpty ? ctrl.findById(discoveredId) : null;
+
+      final String tooltip;
+      if (isManual) {
+        if (discoveredProfile != null && discoveredProfile.id != profile.id) {
+          tooltip =
+              '已手动固定线路：${profile.name}（检测到 ${discoveredProfile.name} 在线，点击可切换或恢复自动）';
+        } else {
+          tooltip = '已手动固定线路：${profile.name}（权重 ${profile.priority}，点击可修改或恢复自动）';
+        }
+      } else {
+        tooltip =
+            '自动探测在线：${profile.name}（权重 ${profile.priority}，连接时自动切服；点击可手动固定）';
+      }
 
       return PopupMenuButton<String>(
-        tooltip: '所属网络：${profile.name}（权重 ${profile.priority}，点击可修改设备绑定线路）',
+        tooltip: tooltip,
         padding: EdgeInsets.zero,
         onSelected: (value) {
           ctrl.setPeerProfileId(peerId, value == '__clear__' ? '' : value);
@@ -1061,39 +1483,64 @@ class ServerProfileBadge extends StatelessWidget {
               child: Row(
                 children: [
                   Icon(
-                    p.id == profileId
+                    isManual && p.id == boundId
                         ? Icons.radio_button_checked
                         : Icons.radio_button_unchecked,
                     size: 14,
                   ),
                   const SizedBox(width: 6),
-                  Text('W${p.priority} ${p.name}',
-                      style: const TextStyle(fontSize: 13)),
+                  Text(
+                    'W${p.priority} ${p.name}${p.id == discoveredId ? ' (在线)' : ''}',
+                    style: const TextStyle(fontSize: 13),
+                  ),
                 ],
               ),
             ),
           const PopupMenuDivider(height: 6),
-          const PopupMenuItem<String>(
+          PopupMenuItem<String>(
             value: '__clear__',
             height: 32,
-            child: Text('清除线路绑定', style: TextStyle(fontSize: 12)),
+            child: Row(
+              children: [
+                Icon(
+                  !isManual
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_unchecked,
+                  size: 14,
+                ),
+                const SizedBox(width: 6),
+                const Text('自动探测线路（默认）', style: TextStyle(fontSize: 12)),
+              ],
+            ),
           ),
         ],
         child: Container(
           margin: const EdgeInsets.only(left: 4),
           padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
           decoration: BoxDecoration(
-            color: color.withAlpha(28),
+            color: color.withAlpha(isManual ? 34 : 18),
             borderRadius: BorderRadius.circular(4),
-            border: Border.all(color: color.withAlpha(110), width: 0.7),
-          ),
-          child: Text(
-            profile.name,
-            style: TextStyle(
-              fontSize: 10,
-              color: color,
-              fontWeight: FontWeight.w500,
+            border: Border.all(
+              color: color.withAlpha(isManual ? 135 : 90),
+              width: 0.7,
             ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (isManual) ...[
+                Icon(Icons.push_pin, size: 9, color: color),
+                const SizedBox(width: 2),
+              ],
+              Text(
+                profile.name,
+                style: TextStyle(
+                  fontSize: 10,
+                  color: color,
+                  fontWeight: isManual ? FontWeight.w600 : FontWeight.w500,
+                ),
+              ),
+            ],
           ),
         ),
       );

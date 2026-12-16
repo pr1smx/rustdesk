@@ -8,12 +8,9 @@ use std::{
     collections::HashMap,
     net::{TcpStream, ToSocketAddrs},
     path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
+    sync::Mutex,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const EMBEDDED_SERVERS_JSON: &str =
@@ -21,10 +18,13 @@ const EMBEDDED_SERVERS_JSON: &str =
 
 const OPTION_AUTO_SWITCH: &str = "custom-server-auto-switch";
 const OPTION_PROFILES_JSON: &str = "custom-server-profiles-json";
+const OPTION_MANUAL_PINNED: &str = "custom-server-manual-pinned";
+const OPTION_LAST_UI_SWITCH_TS: &str = "custom-server-switch-ts";
 const DEFAULT_PRIORITY: u8 = 5;
 const MAX_PRIORITY: u8 = 9;
 const DEFAULT_PROBE_TIMEOUT_MS: u64 = 1800;
 const DEFAULT_FAILOVER_COOLDOWN_SECS: u64 = 8;
+const FAILBACK_UI_GRACE_SECS: u64 = 90;
 const PROBE_CACHE_TTL_SECS: u64 = 15;
 
 fn default_priority() -> u8 {
@@ -123,11 +123,20 @@ struct ProbeCache {
 lazy_static::lazy_static! {
     static ref PROBE_CACHE: Mutex<ProbeCache> = Mutex::new(ProbeCache::default());
     static ref LAST_AUTO_SWITCH: Mutex<Option<Instant>> = Mutex::new(None);
+    /// In-memory map of `peer_id -> highest-weight profile_id` where the peer was last seen online.
+    static ref PEER_DISCOVERED_PROFILES: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
 }
 
-/// Set when the user explicitly clicks a profile in UI so idle auto-failback does not
-/// yank them back to a higher-weight server until the pinned server goes down or auto-switch is re-enabled.
-static MANUAL_PINNED: AtomicBool = AtomicBool::new(false);
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn is_manual_pinned() -> bool {
+    parse_auto_switch_flag(Config::get_option(OPTION_MANUAL_PINNED).as_str(), false)
+}
 
 pub fn normalize_host_port(raw: &str, default_port: u16) -> String {
     let trimmed = raw.trim();
@@ -146,6 +155,141 @@ pub fn normalize_host_port(raw: &str, default_port: u16) -> String {
         format!("[{trimmed}]:{default_port}")
     } else {
         format!("{trimmed}:{default_port}")
+    }
+}
+
+/// Converts an `id_server` (e.g. `10.0.0.1`, `10.0.0.1:21116`, `[::1]:21116`) to its
+/// RustDesk `hbbs` TCP online-query endpoint (`port - 1`, default `21115`).
+pub fn online_query_addr(id_server: &str) -> Option<String> {
+    let normalized = normalize_host_port(id_server, RENDEZVOUS_PORT as u16);
+    if normalized.is_empty() {
+        return None;
+    }
+    let (host, port_str) = normalized.rsplit_once(':')?;
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(format!("{host}:{}", port - 1))
+}
+
+/// Returns profiles sorted deterministically by weight (0..=9 descending), then original index.
+pub fn ordered_profiles(profiles: &[ServerProfile]) -> Vec<ServerProfile> {
+    let mut indexed: Vec<(usize, ServerProfile)> = profiles.iter().cloned().enumerate().collect();
+    indexed.sort_by_key(|(idx, p)| (Reverse(p.priority.min(MAX_PRIORITY)), *idx));
+    indexed.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Aggregates online peer IDs returned by multiple isolated servers.
+/// `per_server_onlines` MUST be passed in priority-descending order; when a peer is online
+/// on multiple servers, the highest-weight server wins deterministically.
+pub fn aggregate_multi_server_online_states(
+    ids: &[String],
+    per_server_onlines: &[(String, Vec<String>)],
+) -> (Vec<String>, Vec<String>, HashMap<String, String>) {
+    let mut discovered: HashMap<String, String> = HashMap::new();
+    for (profile_id, server_onlines) in per_server_onlines {
+        for peer_id in server_onlines {
+            discovered
+                .entry(peer_id.clone())
+                .or_insert_with(|| profile_id.clone());
+        }
+    }
+    let mut onlines = Vec::new();
+    let mut offlines = Vec::new();
+    for id in ids {
+        if discovered.contains_key(id) {
+            onlines.push(id.clone());
+        } else {
+            offlines.push(id.clone());
+        }
+    }
+    (onlines, offlines, discovered)
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+fn push_discovered_peer_profiles_event(snapshot: &HashMap<String, String>) {
+    let event = serde_json::json!({
+        "name": "peer_server_profiles_updated",
+        "peers": snapshot,
+    })
+    .to_string();
+    let _ = crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, event);
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios", feature = "flutter")))]
+fn push_discovered_peer_profiles_event(_snapshot: &HashMap<String, String>) {}
+
+pub fn update_discovered_peer_profiles(discovered: &HashMap<String, String>) {
+    if discovered.is_empty() {
+        return;
+    }
+    let mut changed = false;
+    let snapshot = {
+        let Ok(mut map) = PEER_DISCOVERED_PROFILES.lock() else {
+            return;
+        };
+        for (peer_id, profile_id) in discovered {
+            if map.get(peer_id).map(|v| v.as_str()) != Some(profile_id.as_str()) {
+                map.insert(peer_id.clone(), profile_id.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        map.clone()
+    };
+    push_discovered_peer_profiles_event(&snapshot);
+}
+
+pub fn clear_discovered_peer_profiles() {
+    let snapshot = {
+        let Ok(mut map) = PEER_DISCOVERED_PROFILES.lock() else {
+            return;
+        };
+        if map.is_empty() {
+            return;
+        }
+        map.clear();
+        map.clone()
+    };
+    push_discovered_peer_profiles_event(&snapshot);
+}
+
+pub fn get_discovered_peer_profiles_json() -> String {
+    let snapshot = PEER_DISCOVERED_PROFILES
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_default();
+    serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_owned())
+}
+
+/// Performs a fast concurrent `OnlineRequest` across all configured servers to locate
+/// the highest-weight server where `peer_id` is currently online.
+pub fn locate_peer_profile_id(peer_id: &str) -> String {
+    let trimmed = peer_id.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let cfg = load_config_for_ui();
+    if cfg.profiles.len() < 2 {
+        return String::new();
+    }
+    let timeout = Duration::from_millis(cfg.probe_timeout_ms.clamp(600, 2500));
+    let ids = vec![trimmed.to_owned()];
+    let Ok(rt) = hbb_common::tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return String::new();
+    };
+    match rt.block_on(crate::client::peer_online::query_online_states_multi_server(&ids, timeout)) {
+        Ok((_, _, discovered)) => discovered.get(trimmed).cloned().unwrap_or_default(),
+        Err(err) => {
+            log::debug!("locate_peer_profile_id({}) failed: {}", trimmed, err);
+            String::new()
+        }
     }
 }
 
@@ -171,7 +315,10 @@ fn sanitize_config(mut cfg: ServerProfilesConfig) -> ServerProfilesConfig {
         // Ensure unique IDs
         let base_id = p.id.clone();
         let mut suffix = 2usize;
-        while cleaned.iter().any(|existing: &ServerProfile| existing.id == p.id) {
+        while cleaned
+            .iter()
+            .any(|existing: &ServerProfile| existing.id == p.id)
+        {
             p.id = format!("{base_id}_{suffix}");
             suffix += 1;
         }
@@ -272,8 +419,7 @@ pub fn match_active_profile_id(
         return String::new();
     }
     if let Some(exact) = profiles.iter().find(|p| {
-        normalize_host_port(&p.id_server, RENDEZVOUS_PORT as u16)
-            .eq_ignore_ascii_case(&cur_norm)
+        normalize_host_port(&p.id_server, RENDEZVOUS_PORT as u16).eq_ignore_ascii_case(&cur_norm)
             && p.key.trim() == current_key.trim()
     }) {
         return exact.id.clone();
@@ -414,7 +560,7 @@ fn write_profile_into_options(opts: &mut HashMap<String, String>, profile: &Serv
 }
 
 /// Applies a profile directly inside the background/service process (`RendezvousMediator`).
-pub fn apply_profile_in_service(profile: &ServerProfile) -> bool {
+fn apply_profile_in_service_inner(profile: &ServerProfile, clear_manual_pin: bool) -> bool {
     let mut opts = Config::get_options();
     let before_id = opts
         .get("custom-rendezvous-server")
@@ -423,8 +569,13 @@ pub fn apply_profile_in_service(profile: &ServerProfile) -> bool {
     let before_relay = opts.get("relay-server").cloned().unwrap_or_default();
     let before_api = opts.get("api-server").cloned().unwrap_or_default();
     let before_key = opts.get("key").cloned().unwrap_or_default();
+    let before_pin = opts.get(OPTION_MANUAL_PINNED).cloned().unwrap_or_default();
 
     write_profile_into_options(&mut opts, profile);
+    if clear_manual_pin {
+        opts.insert(OPTION_MANUAL_PINNED.to_owned(), "N".to_owned());
+        opts.remove(OPTION_LAST_UI_SWITCH_TS);
+    }
 
     let changed = before_id
         != opts
@@ -433,7 +584,8 @@ pub fn apply_profile_in_service(profile: &ServerProfile) -> bool {
             .unwrap_or_default()
         || before_relay != opts.get("relay-server").cloned().unwrap_or_default()
         || before_api != opts.get("api-server").cloned().unwrap_or_default()
-        || before_key != opts.get("key").cloned().unwrap_or_default();
+        || before_key != opts.get("key").cloned().unwrap_or_default()
+        || (clear_manual_pin && before_pin != "N");
 
     if changed {
         Config::set_options(opts);
@@ -445,6 +597,10 @@ pub fn apply_profile_in_service(profile: &ServerProfile) -> bool {
         );
     }
     changed
+}
+
+pub fn apply_profile_in_service(profile: &ServerProfile) -> bool {
+    apply_profile_in_service_inner(profile, false)
 }
 
 /// Called once when `RendezvousMediator::start_all` starts.
@@ -498,15 +654,13 @@ pub fn maybe_auto_failover_on_disconnect() -> bool {
     }
 
     // Current server is unreachable: clear manual pin so future failback works once primary returns.
-    MANUAL_PINNED.store(false, Ordering::SeqCst);
-
     let exclude = if current_id.is_empty() {
         None
     } else {
         Some(current_id.as_str())
     };
     if let Some(candidate) = pick_best_reachable_profile(&cfg.profiles, &results, exclude) {
-        if apply_profile_in_service(candidate) {
+        if apply_profile_in_service_inner(candidate, true) {
             if let Ok(mut last) = LAST_AUTO_SWITCH.lock() {
                 *last = Some(Instant::now());
             }
@@ -522,13 +676,23 @@ pub fn maybe_auto_failover_on_disconnect() -> bool {
 #[cfg(not(target_os = "ios"))]
 pub fn maybe_auto_failback_to_higher_priority() -> bool {
     let cfg = load_config();
-    if cfg.profiles.len() < 2
-        || !is_auto_switch_enabled(&cfg)
-        || MANUAL_PINNED.load(Ordering::SeqCst)
-    {
+    if cfg.profiles.len() < 2 || !is_auto_switch_enabled(&cfg) || is_manual_pinned() {
         return false;
     }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if !crate::updater::has_no_active_conns() {
+        return false;
+    }
+    #[cfg(target_os = "android")]
     if !crate::Connection::alive_conns().is_empty() {
+        return false;
+    }
+    let last_ui_switch_ts = Config::get_option(OPTION_LAST_UI_SWITCH_TS)
+        .parse::<u64>()
+        .unwrap_or(0);
+    if last_ui_switch_ts > 0
+        && current_unix_secs().saturating_sub(last_ui_switch_ts) < FAILBACK_UI_GRACE_SECS
+    {
         return false;
     }
     let cooldown = Duration::from_secs(cfg.failover_cooldown_secs.max(3));
@@ -593,8 +757,7 @@ pub fn save_profiles_config_from_ui(raw_json: &str) -> ResultType<()> {
     let serialized = serde_json::to_string(&cfg)?;
 
     let options_json = crate::ui_interface::get_options();
-    let mut map: HashMap<String, String> =
-        serde_json::from_str(&options_json).unwrap_or_default();
+    let mut map: HashMap<String, String> = serde_json::from_str(&options_json).unwrap_or_default();
     map.insert(OPTION_PROFILES_JSON.to_owned(), serialized);
     map.insert(
         OPTION_AUTO_SWITCH.to_owned(),
@@ -605,7 +768,8 @@ pub fn save_profiles_config_from_ui(raw_json: &str) -> ResultType<()> {
         },
     );
 
-    MANUAL_PINNED.store(false, Ordering::SeqCst);
+    map.insert(OPTION_MANUAL_PINNED.to_owned(), "N".to_owned());
+    map.remove(OPTION_LAST_UI_SWITCH_TS);
 
     if !cfg.profiles.is_empty() {
         let cur_id = map
@@ -629,6 +793,7 @@ pub fn save_profiles_config_from_ui(raw_json: &str) -> ResultType<()> {
     }
 
     clear_probe_cache();
+    clear_discovered_peer_profiles();
     crate::ui_interface::try_set_options(map)?;
 
     #[cfg(target_os = "android")]
@@ -642,12 +807,13 @@ pub fn save_profiles_config_from_ui(raw_json: &str) -> ResultType<()> {
 /// Clears GUI-saved profiles so the client falls back to compile-time embedded defaults (if any).
 pub fn reset_profiles_config_from_ui() -> ResultType<()> {
     let options_json = crate::ui_interface::get_options();
-    let mut map: HashMap<String, String> =
-        serde_json::from_str(&options_json).unwrap_or_default();
+    let mut map: HashMap<String, String> = serde_json::from_str(&options_json).unwrap_or_default();
     map.remove(OPTION_PROFILES_JSON);
     map.remove(OPTION_AUTO_SWITCH);
-    MANUAL_PINNED.store(false, Ordering::SeqCst);
+    map.remove(OPTION_MANUAL_PINNED);
+    map.remove(OPTION_LAST_UI_SWITCH_TS);
     clear_probe_cache();
+    clear_discovered_peer_profiles();
     crate::ui_interface::try_set_options(map)?;
     Ok(())
 }
@@ -679,7 +845,8 @@ pub fn get_profiles_status_json(force_probe: bool) -> String {
     let profiles = ordered
         .into_iter()
         .map(|(_, p)| {
-            let (reachable, latency_ms) = probe_results.get(&p.id).copied().unwrap_or((false, None));
+            let (reachable, latency_ms) =
+                probe_results.get(&p.id).copied().unwrap_or((false, None));
             ProfileProbeResult {
                 id: p.id.clone(),
                 name: p.name.clone(),
@@ -703,18 +870,25 @@ pub fn get_profiles_status_json(force_probe: bool) -> String {
 
 /// Switches profile from the Flutter UI process, forwarding via IPC to the Windows/macOS/Linux
 /// background service and restarting `RendezvousMediator`.
-pub fn switch_profile_from_ui(profile_id: &str) -> ResultType<bool> {
+/// - `manual_pin = true`: user explicitly clicked a server pill (blocks idle failback until server drops or Auto is toggled).
+/// - `manual_pin = false`: automatic cross-server switch for connecting to a peer on another server (allows idle failback after grace window).
+pub fn switch_profile_from_ui(profile_id: &str, manual_pin: bool) -> ResultType<bool> {
     let cfg = load_config_for_ui();
     let Some(profile) = cfg.profiles.iter().find(|p| p.id == profile_id) else {
         hbb_common::bail!("Unknown server profile id: {}", profile_id);
     };
 
-    MANUAL_PINNED.store(true, Ordering::SeqCst);
-
     let options_json = crate::ui_interface::get_options();
-    let mut map: HashMap<String, String> =
-        serde_json::from_str(&options_json).unwrap_or_default();
+    let mut map: HashMap<String, String> = serde_json::from_str(&options_json).unwrap_or_default();
     write_profile_into_options(&mut map, profile);
+    map.insert(
+        OPTION_MANUAL_PINNED.to_owned(),
+        if manual_pin { "Y" } else { "N" }.to_owned(),
+    );
+    map.insert(
+        OPTION_LAST_UI_SWITCH_TS.to_owned(),
+        current_unix_secs().to_string(),
+    );
     crate::ui_interface::try_set_options(map)?;
 
     #[cfg(target_os = "android")]
@@ -737,11 +911,17 @@ pub fn switch_profile_from_ui(profile_id: &str) -> ResultType<bool> {
 }
 
 pub fn set_auto_switch_from_ui(enabled: bool) {
+    let options_json = crate::ui_interface::get_options();
+    let mut map: HashMap<String, String> = serde_json::from_str(&options_json).unwrap_or_default();
+    map.insert(
+        OPTION_AUTO_SWITCH.to_owned(),
+        if enabled { "Y" } else { "N" }.to_owned(),
+    );
     if enabled {
-        MANUAL_PINNED.store(false, Ordering::SeqCst);
+        map.insert(OPTION_MANUAL_PINNED.to_owned(), "N".to_owned());
+        map.remove(OPTION_LAST_UI_SWITCH_TS);
     }
-    let val = if enabled { "Y" } else { "N" };
-    crate::ui_interface::set_option(OPTION_AUTO_SWITCH.to_owned(), val.to_owned());
+    let _ = crate::ui_interface::try_set_options(map);
 }
 
 #[cfg(test)]
@@ -893,5 +1073,58 @@ mod tests {
         let best = pick_best_reachable_profile(&profiles, &results, Some("offline"))
             .expect("should pick online profile");
         assert_eq!(best.id, "online");
+    }
+
+    #[test]
+    fn online_query_addr_handles_ipv4_domain_ipv6_and_custom_ports() {
+        assert_eq!(
+            online_query_addr("10.0.0.1"),
+            Some("10.0.0.1:21115".to_owned())
+        );
+        assert_eq!(
+            online_query_addr("10.0.0.1:21116"),
+            Some("10.0.0.1:21115".to_owned())
+        );
+        assert_eq!(
+            online_query_addr("rd.example.com:31116"),
+            Some("rd.example.com:31115".to_owned())
+        );
+        assert_eq!(online_query_addr("::1"), Some("[::1]:21115".to_owned()));
+        assert_eq!(
+            online_query_addr("[::1]:21116"),
+            Some("[::1]:21115".to_owned())
+        );
+        assert_eq!(online_query_addr("10.0.0.1:0"), None);
+        assert_eq!(online_query_addr("   "), None);
+    }
+
+    #[test]
+    fn aggregate_multi_server_online_states_merges_and_prefers_higher_weight() {
+        let ids = vec![
+            "100001".to_owned(),
+            "200002".to_owned(),
+            "300003".to_owned(),
+            "400004".to_owned(),
+        ];
+        // Passed in weight-descending order: s1 (W9) -> s2 (W6) -> s3 (W3)
+        let per_server = vec![
+            ("s1".to_owned(), vec!["100001".to_owned()]),
+            (
+                "s2".to_owned(),
+                vec!["100001".to_owned(), "200002".to_owned()],
+            ),
+            ("s3".to_owned(), vec!["300003".to_owned()]),
+        ];
+
+        let (onlines, offlines, discovered) =
+            aggregate_multi_server_online_states(&ids, &per_server);
+
+        assert_eq!(onlines, vec!["100001", "200002", "300003"]);
+        assert_eq!(offlines, vec!["400004"]);
+        // 100001 online on both s1 and s2 -> higher-weight s1 wins
+        assert_eq!(discovered.get("100001").map(|s| s.as_str()), Some("s1"));
+        assert_eq!(discovered.get("200002").map(|s| s.as_str()), Some("s2"));
+        assert_eq!(discovered.get("300003").map(|s| s.as_str()), Some("s3"));
+        assert_eq!(discovered.get("400004"), None);
     }
 }

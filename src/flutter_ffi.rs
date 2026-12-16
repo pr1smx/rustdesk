@@ -2829,6 +2829,10 @@ pub fn main_get_common(key: String) -> String {
             crate::server_profiles::get_profiles_status_json(true)
         } else if key == "server-profiles-config" {
             crate::server_profiles::get_profiles_config_json()
+        } else if key == "server-profiles-discovered" {
+            crate::server_profiles::get_discovered_peer_profiles_json()
+        } else if let Some(peer_id) = key.strip_prefix("server-profile-locate:") {
+            crate::server_profiles::locate_peer_profile_id(peer_id)
         } else {
             "".to_owned()
         }
@@ -2851,6 +2855,7 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
     if key.starts_with("verified-download-url-")
         || key == "server-profiles-status"
         || key == "server-profiles-probe"
+        || key.starts_with("server-profile-locate:")
     {
         return SyncReturn("error:unsupported".to_owned());
     }
@@ -2880,8 +2885,14 @@ fn verified_update_artifact_for_release_page_url(
 
 pub fn main_set_common(_key: String, _value: String) {
     if _key == "server-profile-switch" {
-        if let Err(err) = crate::server_profiles::switch_profile_from_ui(&_value) {
+        if let Err(err) = crate::server_profiles::switch_profile_from_ui(&_value, true) {
             log::error!("Failed to switch server profile '{}': {}", _value, err);
+        }
+        return;
+    }
+    if _key == "server-profile-switch-auto" {
+        if let Err(err) = crate::server_profiles::switch_profile_from_ui(&_value, false) {
+            log::error!("Failed to auto-switch server profile '{}': {}", _value, err);
         }
         return;
     }
