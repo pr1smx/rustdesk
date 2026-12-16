@@ -188,6 +188,9 @@ jobs:
           ver = os.environ["VERSION"]
           p = Path("Cargo.toml")
           p.write_text(re.sub(r'^(version\s*=\s*")([^"]+)(")', rf'\g<1>{ver}\3', p.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
+          lock = Path("Cargo.lock")
+          if lock.exists():
+              lock.write_text(re.sub(r'(name\s*=\s*"rustdesk"\r?\nversion\s*=\s*")([^"]+)(")', rf'\g<1>{ver}\3', lock.read_text(encoding="utf-8"), count=1), encoding="utf-8")
           pub = Path("flutter/pubspec.yaml")
           if pub.exists():
               pub.write_text(re.sub(r'^(version:\s*)([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?', rf'\g<1>{ver}+1', pub.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
@@ -425,6 +428,9 @@ jobs:
           ver = os.environ["VERSION"]
           p = Path("Cargo.toml")
           p.write_text(re.sub(r'^(version\s*=\s*")([^"]+)(")', rf'\g<1>{ver}\3', p.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
+          lock = Path("Cargo.lock")
+          if lock.exists():
+              lock.write_text(re.sub(r'(name\s*=\s*"rustdesk"\r?\nversion\s*=\s*")([^"]+)(")', rf'\g<1>{ver}\3', lock.read_text(encoding="utf-8"), count=1), encoding="utf-8")
           pub = Path("flutter/pubspec.yaml")
           if pub.exists():
               pub.write_text(re.sub(r'^(version:\s*)([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?', rf'\g<1>{ver}+1', pub.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
@@ -627,6 +633,9 @@ jobs:
           ver = os.environ["VERSION"]
           p = Path("Cargo.toml")
           p.write_text(re.sub(r'^(version\s*=\s*")([^"]+)(")', rf'\g<1>{ver}\3', p.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
+          lock = Path("Cargo.lock")
+          if lock.exists():
+              lock.write_text(re.sub(r'(name\s*=\s*"rustdesk"\r?\nversion\s*=\s*")([^"]+)(")', rf'\g<1>{ver}\3', lock.read_text(encoding="utf-8"), count=1), encoding="utf-8")
           pub = Path("flutter/pubspec.yaml")
           if pub.exists():
               pub.write_text(re.sub(r'^(version:\s*)([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?', rf'\g<1>{ver}+1', pub.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
@@ -800,6 +809,9 @@ jobs:
           ver = os.environ["VERSION"]
           p = Path("Cargo.toml")
           p.write_text(re.sub(r'^(version\s*=\s*")([^"]+)(")', rf'\g<1>{ver}\3', p.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
+          lock = Path("Cargo.lock")
+          if lock.exists():
+              lock.write_text(re.sub(r'(name\s*=\s*"rustdesk"\r?\nversion\s*=\s*")([^"]+)(")', rf'\g<1>{ver}\3', lock.read_text(encoding="utf-8"), count=1), encoding="utf-8")
           pub = Path("flutter/pubspec.yaml")
           if pub.exists():
               pub.write_text(re.sub(r'^(version:\s*)([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?', rf'\g<1>{ver}+1', pub.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")

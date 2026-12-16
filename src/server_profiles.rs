@@ -4,10 +4,14 @@ use hbb_common::{
 };
 use serde_derive::{Deserialize, Serialize};
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     net::{TcpStream, ToSocketAddrs},
     path::PathBuf,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -17,9 +21,15 @@ const EMBEDDED_SERVERS_JSON: &str =
 
 const OPTION_AUTO_SWITCH: &str = "custom-server-auto-switch";
 const OPTION_PROFILES_JSON: &str = "custom-server-profiles-json";
+const DEFAULT_PRIORITY: u8 = 5;
+const MAX_PRIORITY: u8 = 9;
 const DEFAULT_PROBE_TIMEOUT_MS: u64 = 1800;
 const DEFAULT_FAILOVER_COOLDOWN_SECS: u64 = 8;
 const PROBE_CACHE_TTL_SECS: u64 = 15;
+
+fn default_priority() -> u8 {
+    DEFAULT_PRIORITY
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerProfile {
@@ -27,6 +37,9 @@ pub struct ServerProfile {
     pub id: String,
     #[serde(default)]
     pub name: String,
+    /// Weight from 0 to 9; higher value means higher priority.
+    #[serde(default = "default_priority")]
+    pub priority: u8,
     #[serde(default)]
     pub id_server: String,
     #[serde(default)]
@@ -86,6 +99,7 @@ impl Default for ServerProfilesConfig {
 pub struct ProfileProbeResult {
     pub id: String,
     pub name: String,
+    pub priority: u8,
     pub id_server: String,
     pub relay_server: String,
     pub reachable: bool,
@@ -110,6 +124,10 @@ lazy_static::lazy_static! {
     static ref PROBE_CACHE: Mutex<ProbeCache> = Mutex::new(ProbeCache::default());
     static ref LAST_AUTO_SWITCH: Mutex<Option<Instant>> = Mutex::new(None);
 }
+
+/// Set when the user explicitly clicks a profile in UI so idle auto-failback does not
+/// yank them back to a higher-weight server until the pinned server goes down or auto-switch is re-enabled.
+static MANUAL_PINNED: AtomicBool = AtomicBool::new(false);
 
 pub fn normalize_host_port(raw: &str, default_port: u16) -> String {
     let trimmed = raw.trim();
@@ -140,6 +158,7 @@ fn sanitize_config(mut cfg: ServerProfilesConfig) -> ServerProfilesConfig {
         p.key = p.key.trim().to_owned();
         p.name = p.name.trim().to_owned();
         p.id = p.id.trim().to_owned();
+        p.priority = p.priority.min(MAX_PRIORITY);
         if p.id_server.is_empty() {
             continue;
         }
@@ -348,6 +367,10 @@ fn get_or_refresh_probe_results(
     probe_profiles_concurrently(&cfg.profiles, cfg.probe_timeout_ms)
 }
 
+/// Picks the best reachable profile deterministically by:
+/// 1) Highest `priority` (weight 0..=9, higher wins)
+/// 2) Earlier index in `profiles` (deterministic tie-breaker so two computers with
+///    the same weights converge on the exact same server instead of splitting on latency jitter)
 pub fn pick_best_reachable_profile<'a>(
     profiles: &'a [ServerProfile],
     probe_results: &HashMap<String, (bool, Option<u64>)>,
@@ -355,17 +378,24 @@ pub fn pick_best_reachable_profile<'a>(
 ) -> Option<&'a ServerProfile> {
     profiles
         .iter()
-        .filter(|p| exclude_id.map_or(true, |ex| p.id != ex))
-        .filter_map(|p| {
-            let (reachable, latency) = probe_results.get(&p.id).copied().unwrap_or((false, None));
-            if reachable {
-                Some((p, latency.unwrap_or(u64::MAX)))
-            } else {
-                None
-            }
+        .enumerate()
+        .filter(|(_, p)| exclude_id.map_or(true, |ex| p.id != ex))
+        .filter(|(_, p)| {
+            probe_results
+                .get(&p.id)
+                .map(|(reachable, _)| *reachable)
+                .unwrap_or(false)
         })
-        .min_by_key(|(_, latency)| *latency)
-        .map(|(p, _)| p)
+        .min_by_key(|(idx, p)| (Reverse(p.priority.min(MAX_PRIORITY)), *idx))
+        .map(|(_, p)| p)
+}
+
+fn pick_highest_priority_fallback<'a>(profiles: &'a [ServerProfile]) -> Option<&'a ServerProfile> {
+    profiles
+        .iter()
+        .enumerate()
+        .min_by_key(|(idx, p)| (Reverse(p.priority.min(MAX_PRIORITY)), *idx))
+        .map(|(_, p)| p)
 }
 
 fn write_profile_into_options(opts: &mut HashMap<String, String>, profile: &ServerProfile) {
@@ -408,36 +438,41 @@ pub fn apply_profile_in_service(profile: &ServerProfile) -> bool {
     if changed {
         Config::set_options(opts);
         log::info!(
-            "Switched active server profile to '{}' ({})",
+            "Switched active server profile to '{}' (weight {}, {})",
             profile.name,
+            profile.priority,
             profile.id_server
         );
     }
     changed
 }
 
-/// Called once when `RendezvousMediator::start_all` starts. If no custom server is configured yet,
-/// probes all configured profiles and automatically selects the fastest reachable one.
+/// Called once when `RendezvousMediator::start_all` starts.
+/// - If no custom server is set yet, probes all profiles and picks the highest-weight reachable one.
+/// - If auto-switch is enabled, also ensures we start on the highest-weight reachable server
+///   so two machines configured with the same weights automatically converge on the same server.
 pub fn ensure_initial_profile_selected() {
     let cfg = load_config();
     if cfg.profiles.is_empty() {
         return;
     }
     let current = Config::get_option("custom-rendezvous-server");
-    if !current.trim().is_empty() {
+    if !current.trim().is_empty() && !is_auto_switch_enabled(&cfg) {
         return;
     }
     let results = probe_profiles_concurrently(&cfg.profiles, cfg.probe_timeout_ms);
     if let Some(best) = pick_best_reachable_profile(&cfg.profiles, &results, None) {
         apply_profile_in_service(best);
-    } else if let Some(first) = cfg.profiles.first() {
-        apply_profile_in_service(first);
+    } else if current.trim().is_empty() {
+        if let Some(first) = pick_highest_priority_fallback(&cfg.profiles) {
+            apply_profile_in_service(first);
+        }
     }
 }
 
 /// Called inside `RendezvousMediator::start_all` after a rendezvous connection failure/disconnect.
 /// If auto-switch is enabled, the current profile is unreachable, and another configured profile
-/// IS reachable, switches to it so the next loop iteration connects immediately.
+/// IS reachable, switches to the highest-weight reachable profile so the next iteration connects immediately.
 pub fn maybe_auto_failover_on_disconnect() -> bool {
     let cfg = load_config();
     if cfg.profiles.len() < 2 || !is_auto_switch_enabled(&cfg) {
@@ -462,6 +497,9 @@ pub fn maybe_auto_failover_on_disconnect() -> bool {
         }
     }
 
+    // Current server is unreachable: clear manual pin so future failback works once primary returns.
+    MANUAL_PINNED.store(false, Ordering::SeqCst);
+
     let exclude = if current_id.is_empty() {
         None
     } else {
@@ -478,7 +516,66 @@ pub fn maybe_auto_failover_on_disconnect() -> bool {
     false
 }
 
-/// Returns the full editable `ServerProfilesConfig` JSON (including key and api_server)
+/// Periodically called by `RendezvousMediator::start_all` (e.g. every 60s) to fail back to a
+/// strictly higher-weight server once it recovers — ONLY when auto-switch is enabled, the user
+/// did not manually pin a lower-weight server, and there are NO active remote sessions.
+#[cfg(not(target_os = "ios"))]
+pub fn maybe_auto_failback_to_higher_priority() -> bool {
+    let cfg = load_config();
+    if cfg.profiles.len() < 2
+        || !is_auto_switch_enabled(&cfg)
+        || MANUAL_PINNED.load(Ordering::SeqCst)
+    {
+        return false;
+    }
+    if !crate::Connection::alive_conns().is_empty() {
+        return false;
+    }
+    let cooldown = Duration::from_secs(cfg.failover_cooldown_secs.max(3));
+    if let Ok(last) = LAST_AUTO_SWITCH.lock() {
+        if let Some(ts) = *last {
+            if ts.elapsed() < cooldown {
+                return false;
+            }
+        }
+    }
+
+    let current_id = active_profile_id(&cfg.profiles);
+    let current_priority = cfg
+        .profiles
+        .iter()
+        .find(|p| p.id == current_id)
+        .map(|p| p.priority.min(MAX_PRIORITY))
+        .unwrap_or(0);
+
+    let higher: Vec<ServerProfile> = cfg
+        .profiles
+        .iter()
+        .filter(|p| p.id != current_id && p.priority.min(MAX_PRIORITY) > current_priority)
+        .cloned()
+        .collect();
+    if higher.is_empty() {
+        return false;
+    }
+
+    let results = probe_profiles_concurrently(&higher, cfg.probe_timeout_ms);
+    if let Some(candidate) = pick_best_reachable_profile(&higher, &results, None) {
+        if apply_profile_in_service(candidate) {
+            if let Ok(mut last) = LAST_AUTO_SWITCH.lock() {
+                *last = Some(Instant::now());
+            }
+            log::info!(
+                "Higher-weight server '{}' (weight {}) recovered; failing back.",
+                candidate.name,
+                candidate.priority
+            );
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the full editable `ServerProfilesConfig` JSON (including priority, key, api_server)
 /// for the Flutter GUI management dialog (`main_get_common("server-profiles-config")`).
 pub fn get_profiles_config_json() -> String {
     let mut cfg = load_config_for_ui();
@@ -488,8 +585,8 @@ pub fn get_profiles_config_json() -> String {
 }
 
 /// Saves GUI-edited server profiles into RustDesk's shared Config options (automatically synced
-/// via IPC to the Windows/macOS/Linux background service), and activates a reachable profile
-/// immediately if no valid server is currently active.
+/// via IPC to the Windows/macOS/Linux background service), and activates the highest-weight
+/// reachable profile when auto-switch is enabled or no server is currently active.
 pub fn save_profiles_config_from_ui(raw_json: &str) -> ResultType<()> {
     let parsed: ServerProfilesConfig = serde_json::from_str(raw_json)?;
     let cfg = sanitize_config(parsed);
@@ -508,6 +605,8 @@ pub fn save_profiles_config_from_ui(raw_json: &str) -> ResultType<()> {
         },
     );
 
+    MANUAL_PINNED.store(false, Ordering::SeqCst);
+
     if !cfg.profiles.is_empty() {
         let cur_id = map
             .get("custom-rendezvous-server")
@@ -515,15 +614,16 @@ pub fn save_profiles_config_from_ui(raw_json: &str) -> ResultType<()> {
             .unwrap_or_default();
         let cur_key = map.get("key").cloned().unwrap_or_default();
         let matched_id = match_active_profile_id(&cfg.profiles, &cur_id, &cur_key);
-        if matched_id.is_empty() {
+        if cfg.auto_switch_enabled || matched_id.is_empty() {
             let results = probe_profiles_concurrently(&cfg.profiles, cfg.probe_timeout_ms);
             if let Some(best) = pick_best_reachable_profile(&cfg.profiles, &results, None) {
                 write_profile_into_options(&mut map, best);
-            } else if let Some(first) = cfg.profiles.first() {
-                write_profile_into_options(&mut map, first);
+            } else if matched_id.is_empty() {
+                if let Some(fallback) = pick_highest_priority_fallback(&cfg.profiles) {
+                    write_profile_into_options(&mut map, fallback);
+                }
             }
         } else if let Some(active_profile) = cfg.profiles.iter().find(|p| p.id == matched_id) {
-            // Keep relay/api/key in sync if the user edited the currently active profile
             write_profile_into_options(&mut map, active_profile);
         }
     }
@@ -546,12 +646,14 @@ pub fn reset_profiles_config_from_ui() -> ResultType<()> {
         serde_json::from_str(&options_json).unwrap_or_default();
     map.remove(OPTION_PROFILES_JSON);
     map.remove(OPTION_AUTO_SWITCH);
+    MANUAL_PINNED.store(false, Ordering::SeqCst);
     clear_probe_cache();
     crate::ui_interface::try_set_options(map)?;
     Ok(())
 }
 
-/// Builds JSON payload for Flutter UI (`main_get_common("server-profiles-status" | "server-profiles-probe")`).
+/// Builds JSON payload for Flutter UI (`main_get_common("server-profiles-status" | "server-profiles-probe")`),
+/// sorted by weight descending (highest priority first).
 pub fn get_profiles_status_json(force_probe: bool) -> String {
     let cfg = load_config_for_ui();
     let auto_switch = is_auto_switch_enabled_for_ui(&cfg);
@@ -571,14 +673,17 @@ pub fn get_profiles_status_json(force_probe: bool) -> String {
     let active_id = match_active_profile_id(&cfg.profiles, &current_id_server, &current_key);
     let probe_results = get_or_refresh_probe_results(&cfg, force_probe);
 
-    let profiles = cfg
-        .profiles
-        .iter()
-        .map(|p| {
+    let mut ordered: Vec<(usize, &ServerProfile)> = cfg.profiles.iter().enumerate().collect();
+    ordered.sort_by_key(|(idx, p)| (Reverse(p.priority.min(MAX_PRIORITY)), *idx));
+
+    let profiles = ordered
+        .into_iter()
+        .map(|(_, p)| {
             let (reachable, latency_ms) = probe_results.get(&p.id).copied().unwrap_or((false, None));
             ProfileProbeResult {
                 id: p.id.clone(),
                 name: p.name.clone(),
+                priority: p.priority.min(MAX_PRIORITY),
                 id_server: p.id_server.clone(),
                 relay_server: p.relay_server.clone(),
                 reachable,
@@ -603,6 +708,8 @@ pub fn switch_profile_from_ui(profile_id: &str) -> ResultType<bool> {
     let Some(profile) = cfg.profiles.iter().find(|p| p.id == profile_id) else {
         hbb_common::bail!("Unknown server profile id: {}", profile_id);
     };
+
+    MANUAL_PINNED.store(true, Ordering::SeqCst);
 
     let options_json = crate::ui_interface::get_options();
     let mut map: HashMap<String, String> =
@@ -630,6 +737,9 @@ pub fn switch_profile_from_ui(profile_id: &str) -> ResultType<bool> {
 }
 
 pub fn set_auto_switch_from_ui(enabled: bool) {
+    if enabled {
+        MANUAL_PINNED.store(false, Ordering::SeqCst);
+    }
     let val = if enabled { "Y" } else { "N" };
     crate::ui_interface::set_option(OPTION_AUTO_SWITCH.to_owned(), val.to_owned());
 }
@@ -655,7 +765,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_config_generates_defaults_and_dedups_ids() {
+    fn sanitize_config_clamps_priority_and_dedups_ids() {
         let raw = ServerProfilesConfig {
             auto_switch_enabled: true,
             probe_timeout_ms: 100,
@@ -664,6 +774,7 @@ mod tests {
                 ServerProfile {
                     id: "".into(),
                     name: "".into(),
+                    priority: 99,
                     id_server: "10.0.0.1".into(),
                     relay_server: "".into(),
                     api_server: "".into(),
@@ -672,6 +783,7 @@ mod tests {
                 ServerProfile {
                     id: "net1".into(),
                     name: "B网".into(),
+                    priority: 4,
                     id_server: "10.0.0.2".into(),
                     relay_server: "".into(),
                     api_server: "".into(),
@@ -680,6 +792,7 @@ mod tests {
                 ServerProfile {
                     id: "empty".into(),
                     name: "空行".into(),
+                    priority: 8,
                     id_server: "   ".into(),
                     relay_server: "".into(),
                     api_server: "".into(),
@@ -693,35 +806,55 @@ mod tests {
         assert_eq!(cleaned.profiles.len(), 2);
         assert_eq!(cleaned.profiles[0].id, "net1");
         assert_eq!(cleaned.profiles[0].name, "网络1");
+        assert_eq!(cleaned.profiles[0].priority, 9);
         assert_eq!(cleaned.profiles[1].id, "net1_2");
+        assert_eq!(cleaned.profiles[1].priority, 4);
     }
 
     #[test]
-    fn match_active_profile_prefers_exact_key_match() {
+    fn pick_best_reachable_strictly_prefers_higher_priority_over_latency() {
         let profiles = vec![
             ServerProfile {
-                id: "net1".into(),
-                name: "网1".into(),
-                id_server: "10.1.0.1:21116".into(),
-                relay_server: "10.1.0.1:21117".into(),
+                id: "low_fast".into(),
+                name: "低权重快线".into(),
+                priority: 3,
+                id_server: "10.0.0.1:21116".into(),
+                relay_server: String::new(),
                 api_server: String::new(),
-                key: "key1".into(),
+                key: "k1".into(),
             },
             ServerProfile {
-                id: "net2".into(),
-                name: "网2".into(),
-                id_server: "10.2.0.1".into(),
-                relay_server: "10.2.0.1:21117".into(),
+                id: "high_slow".into(),
+                name: "高权重主线".into(),
+                priority: 9,
+                id_server: "10.0.0.2:21116".into(),
+                relay_server: String::new(),
                 api_server: String::new(),
-                key: "key2".into(),
+                key: "k2".into(),
+            },
+            ServerProfile {
+                id: "tie_second".into(),
+                name: "同权重备线".into(),
+                priority: 9,
+                id_server: "10.0.0.3:21116".into(),
+                relay_server: String::new(),
+                api_server: String::new(),
+                key: "k3".into(),
             },
         ];
-        assert_eq!(match_active_profile_id(&profiles, "10.1.0.1", "key1"), "net1");
-        assert_eq!(
-            match_active_profile_id(&profiles, "10.2.0.1:21116", "key2"),
-            "net2"
-        );
-        assert_eq!(match_active_profile_id(&profiles, "10.3.0.1", "key3"), "");
+        let mut results = HashMap::new();
+        results.insert("low_fast".to_owned(), (true, Some(5)));
+        results.insert("high_slow".to_owned(), (true, Some(80)));
+        results.insert("tie_second".to_owned(), (true, Some(10)));
+
+        // Weight 9 beats weight 3 even with higher latency; among equal weight 9, earlier index wins deterministically.
+        let picked = pick_best_reachable_profile(&profiles, &results, None).unwrap();
+        assert_eq!(picked.id, "high_slow");
+
+        // When weight 9 #1 is unreachable, weight 9 #2 wins over weight 3.
+        results.insert("high_slow".to_owned(), (false, None));
+        let picked2 = pick_best_reachable_profile(&profiles, &results, None).unwrap();
+        assert_eq!(picked2.id, "tie_second");
     }
 
     #[test]
@@ -736,6 +869,7 @@ mod tests {
             ServerProfile {
                 id: "offline".into(),
                 name: "离线网".into(),
+                priority: 9,
                 id_server: format!("127.0.0.1:{closed_port}"),
                 relay_server: String::new(),
                 api_server: String::new(),
@@ -744,6 +878,7 @@ mod tests {
             ServerProfile {
                 id: "online".into(),
                 name: "在线网".into(),
+                priority: 5,
                 id_server: format!("127.0.0.1:{open_port}"),
                 relay_server: String::new(),
                 api_server: String::new(),

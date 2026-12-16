@@ -345,6 +345,22 @@ impl RendezvousMediator {
         scrap::codec::test_av1();
         *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
         crate::server_profiles::ensure_initial_profile_selected();
+        tokio::spawn(async move {
+            loop {
+                sleep(60.).await;
+                if config::option2bool("stop-service", &Config::get_option("stop-service")) {
+                    continue;
+                }
+                let recovered = tokio::task::spawn_blocking(
+                    crate::server_profiles::maybe_auto_failback_to_higher_priority,
+                )
+                .await
+                .unwrap_or(false);
+                if recovered {
+                    Self::restart();
+                }
+            }
+        });
         loop {
             let timeout = Arc::new(RwLock::new(CONNECT_TIMEOUT));
             let conn_start_time = Instant::now();

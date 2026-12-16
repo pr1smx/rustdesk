@@ -11,6 +11,7 @@ const String kPeerServerProfileKey = 'server_profile_id';
 class ServerProfileItem {
   final String id;
   final String name;
+  final int priority;
   final String idServer;
   final String relayServer;
   final bool reachable;
@@ -20,6 +21,7 @@ class ServerProfileItem {
   const ServerProfileItem({
     required this.id,
     required this.name,
+    required this.priority,
     required this.idServer,
     required this.relayServer,
     required this.reachable,
@@ -28,9 +30,13 @@ class ServerProfileItem {
   });
 
   factory ServerProfileItem.fromJson(Map<String, dynamic> json) {
+    final rawPriority = json['priority'] is int
+        ? json['priority'] as int
+        : int.tryParse('${json['priority'] ?? ''}') ?? 5;
     return ServerProfileItem(
       id: (json['id'] ?? '').toString(),
       name: (json['name'] ?? '').toString(),
+      priority: rawPriority.clamp(0, 9),
       idServer: (json['id_server'] ?? '').toString(),
       relayServer: (json['relay_server'] ?? '').toString(),
       reachable: json['reachable'] == true,
@@ -44,6 +50,7 @@ class ServerProfileItem {
 
 class _EditableProfile {
   String id;
+  int priority;
   final TextEditingController nameCtrl;
   final TextEditingController idServerCtrl;
   final TextEditingController relayServerCtrl;
@@ -53,6 +60,7 @@ class _EditableProfile {
 
   _EditableProfile({
     required this.id,
+    this.priority = 5,
     String name = '',
     String idServer = '',
     String relayServer = '',
@@ -75,6 +83,7 @@ class _EditableProfile {
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': nameCtrl.text.trim(),
+        'priority': priority.clamp(0, 9),
         'id_server': idServerCtrl.text.trim(),
         'relay_server': relayServerCtrl.text.trim(),
         'api_server': apiServerCtrl.text.trim(),
@@ -419,8 +428,8 @@ class ServerProfileBar extends StatelessWidget {
               const SizedBox(width: 4),
               Tooltip(
                 message: ctrl.autoSwitchEnabled.value
-                    ? '断线自动切换可达线路：已开启（点击关闭）'
-                    : '断线自动切换可达线路：已关闭（点击开启）',
+                    ? '按权重 (0-9) 自动选路与高权重回切：已开启（点击关闭）'
+                    : '按权重 (0-9) 自动选路与高权重回切：已关闭（点击开启）',
                 child: InkWell(
                   borderRadius: BorderRadius.circular(6),
                   onTap: ctrl.toggleAutoSwitch,
@@ -473,7 +482,7 @@ class ServerProfileBar extends StatelessWidget {
                 ),
               ),
               Tooltip(
-                message: '管理 / 配置多线路服务器',
+                message: '管理 / 配置多线路服务器与权重',
                 child: SizedBox(
                   width: 26,
                   height: 26,
@@ -508,7 +517,7 @@ class ServerProfileBar extends StatelessWidget {
         ? (item.latencyMs != null ? '${item.latencyMs}ms' : '在线')
         : '不可达';
     final tooltipText =
-        '${item.name}\nID: ${item.idServer}${item.relayServer.isNotEmpty ? '\nRelay: ${item.relayServer}' : ''}\n状态: $latencyLabel';
+        '${item.name}（权重 ${item.priority}，0-9 越高越优先）\nID: ${item.idServer}${item.relayServer.isNotEmpty ? '\nRelay: ${item.relayServer}' : ''}\n状态: $latencyLabel';
 
     return Padding(
       padding: EdgeInsets.only(right: index == ctrl.profiles.length - 1 ? 0 : 6),
@@ -549,7 +558,28 @@ class ServerProfileBar extends StatelessWidget {
                     color: statusColor,
                   ),
                 ),
-                const SizedBox(width: 5),
+                const SizedBox(width: 4),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 4, vertical: 0.5),
+                  decoration: BoxDecoration(
+                    color: isActive
+                        ? primary.withAlpha(36)
+                        : Theme.of(context).dividerColor.withAlpha(60),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Text(
+                    'W${item.priority}',
+                    style: TextStyle(
+                      fontSize: 9.5,
+                      fontWeight: FontWeight.w600,
+                      color: isActive
+                          ? primary
+                          : Theme.of(context).textTheme.bodySmall?.color,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
                 Text(
                   item.name,
                   style: TextStyle(
@@ -615,8 +645,12 @@ class _ServerProfilesConfigDialogState
     if (rawList is List && rawList.isNotEmpty) {
       for (int i = 0; i < rawList.length; i++) {
         final m = Map<String, dynamic>.from(rawList[i] as Map);
+        final rawPriority = m['priority'] is int
+            ? m['priority'] as int
+            : int.tryParse('${m['priority'] ?? ''}') ?? 5;
         _items.add(_EditableProfile(
           id: (m['id'] ?? 'net${i + 1}').toString(),
+          priority: rawPriority.clamp(0, 9),
           name: (m['name'] ?? '网络${i + 1}').toString(),
           idServer: (m['id_server'] ?? '').toString(),
           relayServer: (m['relay_server'] ?? '').toString(),
@@ -625,8 +659,13 @@ class _ServerProfilesConfigDialogState
         ));
       }
     } else {
-      for (int i = 1; i <= 3; i++) {
-        _items.add(_EditableProfile(id: 'net$i', name: '网络$i'));
+      const defaultWeights = [9, 6, 3];
+      for (int i = 0; i < 3; i++) {
+        _items.add(_EditableProfile(
+          id: 'net${i + 1}',
+          name: '网络${i + 1}',
+          priority: defaultWeights[i],
+        ));
       }
     }
 
@@ -646,7 +685,11 @@ class _ServerProfilesConfigDialogState
   void _addProfile() {
     final next = _items.length + 1;
     setState(() {
-      _items.add(_EditableProfile(id: 'net$next', name: '网络$next'));
+      _items.add(_EditableProfile(
+        id: 'net$next',
+        name: '网络$next',
+        priority: 5,
+      ));
     });
   }
 
@@ -700,12 +743,18 @@ class _ServerProfilesConfigDialogState
     }
   }
 
+  String _weightLabel(int w) {
+    if (w == 9) return '9 (最高)';
+    if (w == 0) return '0 (最低)';
+    return '$w';
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
     final screenWidth = MediaQuery.of(context).size.width;
-    final dialogWidth = screenWidth > 680 ? 580.0 : screenWidth * 0.92;
+    final dialogWidth = screenWidth > 720 ? 620.0 : screenWidth * 0.94;
 
     return AlertDialog(
       titlePadding: const EdgeInsets.fromLTRB(20, 16, 14, 8),
@@ -717,8 +766,8 @@ class _ServerProfilesConfigDialogState
           const SizedBox(width: 8),
           const Expanded(
             child: Text(
-              '多网络服务器配置',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+              '多网络服务器配置（权重 0-9 越高越优先）',
+              style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600),
             ),
           ),
           IconButton(
@@ -731,7 +780,7 @@ class _ServerProfilesConfigDialogState
       ),
       content: SizedBox(
         width: dialogWidth,
-        height: 430,
+        height: 440,
         child: _loading
             ? const Center(child: CircularProgressIndicator())
             : Column(
@@ -740,9 +789,9 @@ class _ServerProfilesConfigDialogState
                     children: [
                       Expanded(
                         child: Text(
-                          '断线时自动探测并切换到当前网络可达的服务器',
+                          '开启自动选路：按权重 0–9 从高到低选第一台可达服务器；高权重恢复且空闲时自动回切',
                           style: TextStyle(
-                            fontSize: 12.5,
+                            fontSize: 12,
                             color: theme.textTheme.bodySmall?.color,
                           ),
                         ),
@@ -797,18 +846,54 @@ class _ServerProfilesConfigDialogState
                                   ),
                                   const SizedBox(width: 8),
                                   Expanded(
+                                    flex: 3,
                                     child: TextField(
                                       controller: item.nameCtrl,
                                       style: const TextStyle(fontSize: 13),
                                       decoration: const InputDecoration(
                                         isDense: true,
                                         labelText: '线路名称',
-                                        hintText: '例如：公司内网 / 机房A',
+                                        hintText: '例如：主线 / 备线1',
                                         border: OutlineInputBorder(),
                                       ),
                                     ),
                                   ),
-                                  const SizedBox(width: 4),
+                                  const SizedBox(width: 8),
+                                  SizedBox(
+                                    width: 118,
+                                    child: DropdownButtonFormField<int>(
+                                      value: item.priority.clamp(0, 9),
+                                      isDense: true,
+                                      decoration: const InputDecoration(
+                                        isDense: true,
+                                        labelText: '权重 (0-9)',
+                                        contentPadding: EdgeInsets.symmetric(
+                                            horizontal: 8, vertical: 9),
+                                        border: OutlineInputBorder(),
+                                      ),
+                                      items: [
+                                        for (int w = 9; w >= 0; w--)
+                                          DropdownMenuItem<int>(
+                                            value: w,
+                                            child: Text(
+                                              _weightLabel(w),
+                                              style:
+                                                  const TextStyle(fontSize: 12.5),
+                                            ),
+                                          ),
+                                      ],
+                                      onChanged: _saving
+                                          ? null
+                                          : (val) {
+                                              if (val != null) {
+                                                setState(() {
+                                                  item.priority = val;
+                                                });
+                                              }
+                                            },
+                                    ),
+                                  ),
+                                  const SizedBox(width: 2),
                                   IconButton(
                                     tooltip: '删除此线路',
                                     iconSize: 18,
@@ -907,7 +992,8 @@ class _ServerProfilesConfigDialogState
                     child: TextButton.icon(
                       onPressed: _saving ? null : _addProfile,
                       icon: const Icon(Icons.add, size: 16),
-                      label: const Text('添加服务器线路', style: TextStyle(fontSize: 12.5)),
+                      label:
+                          const Text('添加服务器线路', style: TextStyle(fontSize: 12.5)),
                     ),
                   ),
                 ],
@@ -932,7 +1018,7 @@ class _ServerProfilesConfigDialogState
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
               : const Icon(Icons.check, size: 16),
-          label: const Text('保存并立即探测'),
+          label: const Text('保存并按权重选路'),
         ),
       ],
     );
@@ -962,7 +1048,7 @@ class ServerProfileBadge extends StatelessWidget {
       final color = _profileBadgeColor(idx);
 
       return PopupMenuButton<String>(
-        tooltip: '所属网络：${profile.name}（点击可修改设备绑定线路）',
+        tooltip: '所属网络：${profile.name}（权重 ${profile.priority}，点击可修改设备绑定线路）',
         padding: EdgeInsets.zero,
         onSelected: (value) {
           ctrl.setPeerProfileId(peerId, value == '__clear__' ? '' : value);
@@ -981,7 +1067,8 @@ class ServerProfileBadge extends StatelessWidget {
                     size: 14,
                   ),
                   const SizedBox(width: 6),
-                  Text(p.name, style: const TextStyle(fontSize: 13)),
+                  Text('W${p.priority} ${p.name}',
+                      style: const TextStyle(fontSize: 13)),
                 ],
               ),
             ),
