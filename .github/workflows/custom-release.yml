@@ -730,7 +730,17 @@ jobs:
           sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
           cp "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/${{ matrix.job.ndk_lib_triple }}/libc++_shared.so" "./flutter/android/app/src/main/jniLibs/${{ matrix.job.abi }}/"
           pushd flutter
-          flutter build apk --release --target-platform ${{ matrix.job.flutter_platform }} --split-per-abi
+          for attempt in 1 2 3; do
+            if flutter build apk --release --target-platform ${{ matrix.job.flutter_platform }} --split-per-abi; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "flutter build apk failed after 3 attempts"
+              exit 1
+            fi
+            echo "Gradle/Maven transient failure on attempt ${attempt}; retrying in $((attempt * 20))s..."
+            sleep $((attempt * 20))
+          done
           mkdir -p ../signed-apk
           mv "build/app/outputs/flutter-apk/app-${{ matrix.job.abi }}-release.apk" "../signed-apk/rustdesk-${VERSION}-${{ matrix.job.arch }}.apk"
           popd

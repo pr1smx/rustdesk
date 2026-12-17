@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/api_server_warning.dart';
+import 'package:flutter_hbb/common/widgets/server_profile_bar.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:get/get.dart';
@@ -73,6 +74,16 @@ void showServerSettingsWithValue(
   const labelWidth = 120.0;
   const labelSpacing = 8.0;
   var isInProgress = false;
+  if (!isWeb && ServerProfileController.instance.profiles.isEmpty) {
+    await ServerProfileController.instance.refreshStatus(forceProbe: false);
+  }
+  final multiCtrl = !isWeb ? ServerProfileController.instance : null;
+  final bool managedByMultiServer =
+      multiCtrl != null && multiCtrl.profiles.isNotEmpty;
+  final activeProfile = managedByMultiServer
+      ? multiCtrl.findById(multiCtrl.activeId.value)
+      : null;
+
   final idCtrl = TextEditingController(text: serverConfig.idServer);
   final relayCtrl = TextEditingController(text: serverConfig.relayServer);
   final apiCtrl = TextEditingController(text: serverConfig.apiServer);
@@ -128,7 +139,8 @@ void showServerSettingsWithValue(
                     EdgeInsets.symmetric(horizontal: 8, vertical: 12),
                 showLabelText: false,
                 validator: validator,
-                autofocus: autofocus,
+                autofocus: autofocus && !managedByMultiServer,
+                readOnly: managedByMultiServer,
               ).workaroundFreezeLinuxMint(),
             ),
           ],
@@ -140,6 +152,7 @@ void showServerSettingsWithValue(
         controller: controller,
         errorMsg: errorMsg,
         validator: validator,
+        readOnly: managedByMultiServer,
       ).workaroundFreezeLinuxMint();
     }
 
@@ -147,7 +160,8 @@ void showServerSettingsWithValue(
       title: Row(
         children: [
           Expanded(child: Text(translate('ID/Relay Server'))),
-          ...ServerConfigImportExportWidgets(controllers, errMsgs),
+          if (!managedByMultiServer)
+            ...ServerConfigImportExportWidgets(controllers, errMsgs),
         ],
       ),
       content: ConstrainedBox(
@@ -156,6 +170,43 @@ void showServerSettingsWithValue(
           child: Obx(() => Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  if (managedByMultiServer) ...[
+                    Container(
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(bottom: 12),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: Theme.of(context)
+                            .colorScheme
+                            .primary
+                            .withAlpha(24),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: Theme.of(context)
+                              .colorScheme
+                              .primary
+                              .withAlpha(110),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.hub_outlined,
+                            size: 18,
+                            color: Theme.of(context).colorScheme.primary,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '当前已由「多网络服务器配置」接管（共 ${multiCtrl.profiles.length} 台，当前主服：${activeProfile != null ? '${activeProfile.name} (W${activeProfile.priority})' : '自动'}）。此处仅作只读展示，避免与多服配置互相覆盖。',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   buildField(translate('ID Server'), idCtrl, idServerMsg.value,
                       autofocus: true),
                   SizedBox(height: 8),
@@ -200,23 +251,43 @@ void showServerSettingsWithValue(
               )),
         ),
       ),
-      actions: [
-        dialogButton('Cancel', onPressed: () {
-          close();
-        }, isOutline: true),
-        dialogButton(
-          'OK',
-          onPressed: () async {
-            if (await submit()) {
-              close();
-              showToast(translate('Successful'));
-              upSetState?.call(() {});
-            } else {
-              showToast(translate('Failed'));
-            }
-          },
-        ),
-      ],
+      actions: managedByMultiServer
+          ? [
+              dialogButton('Close', onPressed: () {
+                close();
+              }, isOutline: true),
+              dialogButton(
+                '打开多服务器配置',
+                onPressed: () {
+                  final targetCtx =
+                      Navigator.of(context, rootNavigator: true).context;
+                  close();
+                  Future.microtask(() async {
+                    if (targetCtx.mounted) {
+                      await showServerProfilesConfigDialog(targetCtx);
+                      upSetState?.call(() {});
+                    }
+                  });
+                },
+              ),
+            ]
+          : [
+              dialogButton('Cancel', onPressed: () {
+                close();
+              }, isOutline: true),
+              dialogButton(
+                'OK',
+                onPressed: () async {
+                  if (await submit()) {
+                    close();
+                    showToast(translate('Successful'));
+                    upSetState?.call(() {});
+                  } else {
+                    showToast(translate('Failed'));
+                  }
+                },
+              ),
+            ],
     );
   });
 }
@@ -228,10 +299,12 @@ TextFormField serverSettingsTextFormField({
   String? Function(String?)? validator,
   bool autofocus = false,
   bool showLabelText = true,
+  bool readOnly = false,
   EdgeInsetsGeometry? contentPadding,
 }) {
   return TextFormField(
     controller: controller,
+    readOnly: readOnly,
     decoration: InputDecoration(
       labelText: showLabelText ? label : null,
       errorText: errorMsg.isEmpty ? null : errorMsg,
