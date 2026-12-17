@@ -737,6 +737,7 @@ class _ServerProfilesConfigDialogState
   bool _loading = true;
   bool _saving = false;
   bool _autoSwitch = true;
+  bool _multiRegister = true;
   int _probeTimeoutMs = 1800;
   int _cooldownSecs = 8;
   String? _noticeText;
@@ -753,6 +754,7 @@ class _ServerProfilesConfigDialogState
     final data = await ServerProfileController.instance.loadEditableConfig();
     if (!mounted) return;
     _autoSwitch = data['auto_switch_enabled'] != false;
+    _multiRegister = data['multi_register_enabled'] != false;
     if (data['probe_timeout_ms'] is int) {
       _probeTimeoutMs = data['probe_timeout_ms'] as int;
     }
@@ -883,6 +885,7 @@ class _ServerProfilesConfigDialogState
     try {
       final payload = {
         'auto_switch_enabled': _autoSwitch,
+        'multi_register_enabled': _multiRegister,
         'probe_timeout_ms': _probeTimeoutMs,
         'failover_cooldown_secs': _cooldownSecs,
         'profiles': configured,
@@ -955,6 +958,9 @@ class _ServerProfilesConfigDialogState
           if (importedMap['auto_switch_enabled'] is bool) {
             _autoSwitch = importedMap['auto_switch_enabled'] as bool;
           }
+          if (importedMap['multi_register_enabled'] is bool) {
+            _multiRegister = importedMap['multi_register_enabled'] as bool;
+          }
           if (importedMap['probe_timeout_ms'] is int) {
             _probeTimeoutMs = importedMap['probe_timeout_ms'] as int;
           }
@@ -1025,6 +1031,7 @@ class _ServerProfilesConfigDialogState
     try {
       final payload = {
         'auto_switch_enabled': _autoSwitch,
+        'multi_register_enabled': _multiRegister,
         'probe_timeout_ms': _probeTimeoutMs,
         'failover_cooldown_secs': _cooldownSecs,
         'profiles': _items
@@ -1100,7 +1107,7 @@ class _ServerProfilesConfigDialogState
       ),
       content: SizedBox(
         width: dialogWidth,
-        height: 440,
+        height: 470,
         child: _loading
             ? const Center(child: CircularProgressIndicator())
             : Column(
@@ -1121,6 +1128,25 @@ class _ServerProfilesConfigDialogState
                         onChanged: _saving
                             ? null
                             : (v) => setState(() => _autoSwitch = v),
+                      ),
+                    ],
+                  ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '全服同时广播在线：同时向全部已配置服务器注册心跳，仅绑定 S2/S3 的其他客户端也能直接发现并连入本机',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: theme.textTheme.bodySmall?.color,
+                          ),
+                        ),
+                      ),
+                      Switch(
+                        value: _multiRegister,
+                        onChanged: _saving
+                            ? null
+                            : (v) => setState(() => _multiRegister = v),
                       ),
                     ],
                   ),

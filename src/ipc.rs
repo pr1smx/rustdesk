@@ -824,6 +824,8 @@ pub struct CheckIfRestart {
     disable_udp: String,
     allow_insecure_tls_fallback: String,
     api_server: String,
+    custom_profiles_json: String,
+    custom_multi_register: String,
 }
 
 impl CheckIfRestart {
@@ -839,6 +841,10 @@ impl CheckIfRestart {
                 keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK,
             ),
             api_server: Config::get_option("api-server"),
+            custom_profiles_json: Config::get_option(crate::server_profiles::OPTION_PROFILES_JSON),
+            custom_multi_register: Config::get_option(
+                crate::server_profiles::OPTION_MULTI_REGISTER,
+            ),
         }
     }
 }
@@ -855,6 +861,10 @@ impl Drop for CheckIfRestart {
             || self.ws != Config::get_option(OPTION_ALLOW_WEBSOCKET)
             || self.disable_udp != Config::get_option(keys::OPTION_DISABLE_UDP)
             || self.api_server != Config::get_option("api-server")
+            || self.custom_profiles_json
+                != Config::get_option(crate::server_profiles::OPTION_PROFILES_JSON)
+            || self.custom_multi_register
+                != Config::get_option(crate::server_profiles::OPTION_MULTI_REGISTER)
         {
             if allow_insecure_tls_fallback_changed {
                 hbb_common::tls::reset_tls_cache();

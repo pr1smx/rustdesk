@@ -17,7 +17,8 @@ const EMBEDDED_SERVERS_JSON: &str =
     include_str!(concat!(env!("OUT_DIR"), "/custom_servers_embedded.json"));
 
 const OPTION_AUTO_SWITCH: &str = "custom-server-auto-switch";
-const OPTION_PROFILES_JSON: &str = "custom-server-profiles-json";
+pub const OPTION_PROFILES_JSON: &str = "custom-server-profiles-json";
+pub const OPTION_MULTI_REGISTER: &str = "custom-server-multi-register";
 const OPTION_MANUAL_PINNED: &str = "custom-server-manual-pinned";
 const OPTION_LAST_UI_SWITCH_TS: &str = "custom-server-switch-ts";
 const DEFAULT_PRIORITY: u8 = 5;
@@ -64,6 +65,10 @@ impl ServerProfile {
 pub struct ServerProfilesConfig {
     #[serde(default = "default_true")]
     pub auto_switch_enabled: bool,
+    /// When true (default), `RendezvousMediator` registers on ALL configured servers concurrently
+    /// so peers bound only to a single secondary server (e.g. S2/S3) can still discover and connect here.
+    #[serde(default = "default_true")]
+    pub multi_register_enabled: bool,
     #[serde(default = "default_probe_timeout_ms")]
     pub probe_timeout_ms: u64,
     #[serde(default = "default_failover_cooldown_secs")]
@@ -88,6 +93,7 @@ impl Default for ServerProfilesConfig {
     fn default() -> Self {
         Self {
             auto_switch_enabled: true,
+            multi_register_enabled: true,
             probe_timeout_ms: DEFAULT_PROBE_TIMEOUT_MS,
             failover_cooldown_secs: DEFAULT_FAILOVER_COOLDOWN_SECS,
             profiles: Vec::new(),
@@ -407,6 +413,49 @@ pub fn is_auto_switch_enabled(cfg: &ServerProfilesConfig) -> bool {
 pub fn is_auto_switch_enabled_for_ui(cfg: &ServerProfilesConfig) -> bool {
     let opt = crate::ui_interface::get_option(OPTION_AUTO_SWITCH);
     parse_auto_switch_flag(opt.as_str(), cfg.auto_switch_enabled)
+}
+
+pub fn is_multi_register_enabled(cfg: &ServerProfilesConfig) -> bool {
+    let opt = Config::get_option(OPTION_MULTI_REGISTER);
+    parse_auto_switch_flag(opt.as_str(), cfg.multi_register_enabled)
+}
+
+pub fn is_multi_register_enabled_for_ui(cfg: &ServerProfilesConfig) -> bool {
+    let opt = crate::ui_interface::get_option(OPTION_MULTI_REGISTER);
+    parse_auto_switch_flag(opt.as_str(), cfg.multi_register_enabled)
+}
+
+/// Filters configured profiles to those not already covered by `primary_hosts`, deduplicating
+/// by normalized `host:port` (case-insensitive) in priority-descending order.
+pub fn filter_secondary_profiles(
+    profiles: &[ServerProfile],
+    primary_hosts: &[String],
+) -> Vec<ServerProfile> {
+    let mut seen: std::collections::HashSet<String> = primary_hosts
+        .iter()
+        .map(|h| normalize_host_port(h, RENDEZVOUS_PORT as u16).to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+
+    let mut out = Vec::new();
+    for p in ordered_profiles(profiles) {
+        let norm = normalize_host_port(&p.id_server, RENDEZVOUS_PORT as u16).to_ascii_lowercase();
+        if norm.is_empty() || !seen.insert(norm) {
+            continue;
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// Returns secondary server profiles that should run concurrent background `RendezvousMediator`
+/// instances alongside `primary_hosts` so clients bound only to S2/S3 can reach this device.
+pub fn secondary_profiles_for_registration(primary_hosts: &[String]) -> Vec<ServerProfile> {
+    let cfg = load_config();
+    if cfg.profiles.len() < 2 || !is_multi_register_enabled(&cfg) {
+        return Vec::new();
+    }
+    filter_secondary_profiles(&cfg.profiles, primary_hosts)
 }
 
 pub fn match_active_profile_id(
@@ -744,8 +793,10 @@ pub fn maybe_auto_failback_to_higher_priority() -> bool {
 pub fn get_profiles_config_json() -> String {
     let mut cfg = load_config_for_ui();
     cfg.auto_switch_enabled = is_auto_switch_enabled_for_ui(&cfg);
-    serde_json::to_string(&cfg)
-        .unwrap_or_else(|_| r#"{"auto_switch_enabled":true,"profiles":[]}"#.to_owned())
+    cfg.multi_register_enabled = is_multi_register_enabled_for_ui(&cfg);
+    serde_json::to_string(&cfg).unwrap_or_else(|_| {
+        r#"{"auto_switch_enabled":true,"multi_register_enabled":true,"profiles":[]}"#.to_owned()
+    })
 }
 
 /// Saves GUI-edited server profiles into RustDesk's shared Config options (automatically synced
@@ -762,6 +813,14 @@ pub fn save_profiles_config_from_ui(raw_json: &str) -> ResultType<()> {
     map.insert(
         OPTION_AUTO_SWITCH.to_owned(),
         if cfg.auto_switch_enabled {
+            "Y".to_owned()
+        } else {
+            "N".to_owned()
+        },
+    );
+    map.insert(
+        OPTION_MULTI_REGISTER.to_owned(),
+        if cfg.multi_register_enabled {
             "Y".to_owned()
         } else {
             "N".to_owned()
@@ -810,6 +869,7 @@ pub fn reset_profiles_config_from_ui() -> ResultType<()> {
     let mut map: HashMap<String, String> = serde_json::from_str(&options_json).unwrap_or_default();
     map.remove(OPTION_PROFILES_JSON);
     map.remove(OPTION_AUTO_SWITCH);
+    map.remove(OPTION_MULTI_REGISTER);
     map.remove(OPTION_MANUAL_PINNED);
     map.remove(OPTION_LAST_UI_SWITCH_TS);
     clear_probe_cache();
@@ -948,6 +1008,7 @@ mod tests {
     fn sanitize_config_clamps_priority_and_dedups_ids() {
         let raw = ServerProfilesConfig {
             auto_switch_enabled: true,
+            multi_register_enabled: true,
             probe_timeout_ms: 100,
             failover_cooldown_secs: 1,
             profiles: vec![
@@ -1126,5 +1187,50 @@ mod tests {
         assert_eq!(discovered.get("200002").map(|s| s.as_str()), Some("s2"));
         assert_eq!(discovered.get("300003").map(|s| s.as_str()), Some("s3"));
         assert_eq!(discovered.get("400004"), None);
+    }
+
+    #[test]
+    fn filter_secondary_profiles_excludes_primary_and_duplicates() {
+        let profiles = vec![
+            ServerProfile {
+                id: "s1".into(),
+                name: "yf".into(),
+                priority: 9,
+                id_server: "rd.mulisoft.com".into(),
+                relay_server: String::new(),
+                api_server: String::new(),
+                key: "k1".into(),
+            },
+            ServerProfile {
+                id: "s2".into(),
+                name: "cu".into(),
+                priority: 6,
+                id_server: "curd.315349.xyz:21116".into(),
+                relay_server: String::new(),
+                api_server: String::new(),
+                key: "k2".into(),
+            },
+            ServerProfile {
+                id: "s3".into(),
+                name: "ct".into(),
+                priority: 3,
+                id_server: "ctrd.315349.xyz".into(),
+                relay_server: String::new(),
+                api_server: String::new(),
+                key: "k3".into(),
+            },
+            ServerProfile {
+                id: "s2_dup".into(),
+                name: "cu_dup".into(),
+                priority: 2,
+                id_server: "CURD.315349.XYZ".into(),
+                relay_server: String::new(),
+                api_server: String::new(),
+                key: "k2".into(),
+            },
+        ];
+        let secondary = filter_secondary_profiles(&profiles, &["rd.mulisoft.com:21116".to_owned()]);
+        let ids: Vec<&str> = secondary.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["s2", "s3"]);
     }
 }

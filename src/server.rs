@@ -376,6 +376,29 @@ pub async fn create_relay_connection(
     ipv4: bool,
     meta: ConnectionMeta,
 ) {
+    create_relay_connection_with_key(
+        server,
+        relay_server,
+        uuid,
+        peer_addr,
+        secure,
+        ipv4,
+        meta,
+        None,
+    )
+    .await;
+}
+
+pub async fn create_relay_connection_with_key(
+    server: ServerPtr,
+    relay_server: String,
+    uuid: String,
+    peer_addr: SocketAddr,
+    secure: bool,
+    ipv4: bool,
+    meta: ConnectionMeta,
+    key_override: Option<String>,
+) {
     if let Err(err) = create_relay_connection_(
         server,
         relay_server,
@@ -384,6 +407,7 @@ pub async fn create_relay_connection(
         secure,
         ipv4,
         meta,
+        key_override,
     )
     .await
     {
@@ -404,6 +428,7 @@ async fn create_relay_connection_(
     secure: bool,
     ipv4: bool,
     meta: ConnectionMeta,
+    key_override: Option<String>,
 ) -> ResultType<()> {
     // The proxy's address family does not constrain the relay target.
     let relay_server = crate::check_port(relay_server, RELAY_PORT);
@@ -414,7 +439,10 @@ async fn create_relay_connection_(
     )
     .await?;
     let mut msg_out = RendezvousMessage::new();
-    let licence_key = crate::get_key(true).await;
+    let licence_key = match key_override {
+        Some(k) => k,
+        None => crate::get_key(true).await,
+    };
     msg_out.set_request_relay(RequestRelay {
         licence_key,
         uuid,

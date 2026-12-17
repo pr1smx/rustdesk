@@ -302,9 +302,29 @@ pub struct RendezvousMediator {
     host: String,
     host_prefix: String,
     keep_alive: i32,
+    is_secondary: bool,
+    secondary_key_confirmed: bool,
+    profile_key: Option<String>,
+    profile_relay_server: Option<String>,
+    secondary_stop: Option<Arc<AtomicBool>>,
 }
 
 impl RendezvousMediator {
+    fn should_stop(&self) -> bool {
+        SHOULD_EXIT.load(Ordering::SeqCst)
+            || self
+                .secondary_stop
+                .as_ref()
+                .map(|flag| flag.load(Ordering::SeqCst))
+                .unwrap_or(false)
+    }
+
+    async fn server_key(&self) -> String {
+        if let Some(key) = &self.profile_key {
+            return key.clone();
+        }
+        crate::get_key(true).await
+    }
     pub fn restart() {
         SHOULD_EXIT.store(true, Ordering::SeqCst);
         MANUAL_RESTARTED.store(true, Ordering::SeqCst);
@@ -372,6 +392,47 @@ impl RendezvousMediator {
                 let servers = Config::get_rendezvous_servers();
                 SHOULD_EXIT.store(false, Ordering::SeqCst);
                 MANUAL_RESTARTED.store(false, Ordering::SeqCst);
+                let secondary_stop = Arc::new(AtomicBool::new(false));
+                let secondary_profiles =
+                    crate::server_profiles::secondary_profiles_for_registration(&servers);
+                for profile in secondary_profiles {
+                    let server = server.clone();
+                    let stop_flag = secondary_stop.clone();
+                    tokio::spawn(async move {
+                        log::info!(
+                            "start secondary rendezvous broadcast for '{}' ({})",
+                            profile.name,
+                            profile.id_server
+                        );
+                        while !SHOULD_EXIT.load(Ordering::SeqCst)
+                            && !stop_flag.load(Ordering::SeqCst)
+                        {
+                            if let Err(err) = Self::start_with_profile(
+                                server.clone(),
+                                profile.id_server.clone(),
+                                Some(profile.clone()),
+                                Some(stop_flag.clone()),
+                            )
+                            .await
+                            {
+                                log::debug!(
+                                    "secondary rendezvous mediator '{}' ({}) error: {}",
+                                    profile.name,
+                                    profile.id_server,
+                                    err
+                                );
+                            }
+                            for _ in 0..30 {
+                                if SHOULD_EXIT.load(Ordering::SeqCst)
+                                    || stop_flag.load(Ordering::SeqCst)
+                                {
+                                    break;
+                                }
+                                sleep(0.5).await;
+                            }
+                        }
+                    });
+                }
                 for host in servers.clone() {
                     let server = server.clone();
                     let timeout = timeout.clone();
@@ -397,6 +458,7 @@ impl RendezvousMediator {
                     }));
                 }
                 join_all(futs).await;
+                secondary_stop.store(true, Ordering::SeqCst);
             } else {
                 server.write().unwrap().close_connections();
             }
@@ -439,14 +501,32 @@ impl RendezvousMediator {
     }
 
     pub async fn start_udp(server: ServerPtr, host: String) -> ResultType<()> {
+        Self::start_udp_with_profile(server, host, None, None).await
+    }
+
+    async fn start_udp_with_profile(
+        server: ServerPtr,
+        host: String,
+        profile: Option<crate::server_profiles::ServerProfile>,
+        secondary_stop: Option<Arc<AtomicBool>>,
+    ) -> ResultType<()> {
+        let is_secondary = profile.is_some();
         let host = check_port(&host, RENDEZVOUS_PORT);
-        log::info!("start udp: {host}");
+        log::info!(
+            "start udp{}: {host}",
+            if is_secondary { " (secondary)" } else { "" }
+        );
         let (mut socket, mut addr) = new_udp_for(&host, CONNECT_TIMEOUT).await?;
         let mut rz = Self {
             addr: addr.clone(),
             host: host.clone(),
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
+            is_secondary,
+            secondary_key_confirmed: false,
+            profile_key: profile.as_ref().map(|p| p.key.trim().to_owned()),
+            profile_relay_server: profile.as_ref().map(|p| p.relay_server.trim().to_owned()),
+            secondary_stop,
         };
 
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
@@ -471,7 +551,7 @@ impl RendezvousMediator {
                     .map(|x| x.elapsed().as_micros() as i64)
                     .unwrap_or(0);
                 last_register_sent = None;
-                if latency < 0 || latency > 1_000_000 {
+                if is_secondary || latency < 0 || latency > 1_000_000 {
                     return;
                 }
                 if ema_latency == 0 {
@@ -507,7 +587,7 @@ impl RendezvousMediator {
                     }
                 },
                 _ = timer.tick() => {
-                    if SHOULD_EXIT.load(Ordering::SeqCst) {
+                    if rz.should_stop() {
                         break;
                     }
                     // The server already told us this device is not deployed. Skip
@@ -515,7 +595,7 @@ impl RendezvousMediator {
                     // DEPLOY_RETRY_INTERVAL elapses, otherwise the loop spins every
                     // few seconds (log spam + misapplied network-recovery rebind)
                     // until the operator runs `rustdesk --deploy`.
-                    if deploy_register_throttled().await {
+                    if !is_secondary && deploy_register_throttled().await {
                         continue;
                     }
                     let now = Some(Instant::now());
@@ -532,7 +612,9 @@ impl RendezvousMediator {
                         if timeout {
                             fails += 1;
                             if fails >= MAX_FAILS2 {
-                                Config::update_latency(&host, -1);
+                                if !is_secondary {
+                                    Config::update_latency(&host, -1);
+                                }
                                 old_latency = 0;
                                 if last_dns_check.elapsed().as_millis() as i64 > DNS_INTERVAL {
                                     // in some case of network reconnect (dial IP network),
@@ -545,7 +627,9 @@ impl RendezvousMediator {
                                     last_dns_check = Instant::now();
                                 }
                             } else if fails >= MAX_FAILS1 {
-                                Config::update_latency(&host, 0);
+                                if !is_secondary {
+                                    Config::update_latency(&host, 0);
+                                }
                                 old_latency = 0;
                             }
                         }
@@ -578,28 +662,44 @@ impl RendezvousMediator {
                 update_latency();
                 match rpr.result.enum_value() {
                     Ok(register_pk_response::Result::OK) => {
-                        Config::set_key_confirmed(true);
-                        Config::set_host_key_confirmed(&self.host_prefix, true);
-                        *SOLVING_PK_MISMATCH.lock().await = "".to_owned();
-                        NEEDS_DEPLOY.store(false, Ordering::SeqCst);
-                        #[cfg(target_os = "android")]
-                        reset_needs_deploy_notification();
+                        if self.is_secondary {
+                            self.secondary_key_confirmed = true;
+                        } else {
+                            Config::set_key_confirmed(true);
+                            Config::set_host_key_confirmed(&self.host_prefix, true);
+                            *SOLVING_PK_MISMATCH.lock().await = "".to_owned();
+                            NEEDS_DEPLOY.store(false, Ordering::SeqCst);
+                            #[cfg(target_os = "android")]
+                            reset_needs_deploy_notification();
+                        }
                     }
                     Ok(register_pk_response::Result::UUID_MISMATCH) => {
-                        self.handle_uuid_mismatch(sink).await?;
+                        if self.is_secondary {
+                            log::warn!(
+                                "Ignoring UUID_MISMATCH from secondary server {} to keep primary device ID unchanged",
+                                self.host
+                            );
+                        } else {
+                            self.handle_uuid_mismatch(sink).await?;
+                        }
                     }
                     Ok(register_pk_response::Result::NOT_DEPLOYED) => {
-                        if !NEEDS_DEPLOY.load(Ordering::SeqCst) {
-                            log::warn!("Server requires deployment. Run `rustdesk --deploy --token <api_token>` on this device.");
+                        if self.is_secondary {
+                            self.secondary_key_confirmed = false;
+                            log::debug!("Secondary server {} returned NOT_DEPLOYED", self.host);
+                        } else {
+                            if !NEEDS_DEPLOY.load(Ordering::SeqCst) {
+                                log::warn!("Server requires deployment. Run `rustdesk --deploy --token <api_token>` on this device.");
+                            }
+                            NEEDS_DEPLOY.store(true, Ordering::SeqCst);
+                            // Clear key_confirmed so the UI reflects the truth: this device is
+                            // not currently registered. Covers the case where an online device
+                            // was deleted by an admin while running.
+                            Config::set_key_confirmed(false);
+                            Config::set_host_key_confirmed(&self.host_prefix, false);
+                            #[cfg(target_os = "android")]
+                            notify_android_needs_deploy();
                         }
-                        NEEDS_DEPLOY.store(true, Ordering::SeqCst);
-                        // Clear key_confirmed so the UI reflects the truth: this device is
-                        // not currently registered. Covers the case where an online device
-                        // was deleted by an admin while running.
-                        Config::set_key_confirmed(false);
-                        Config::set_host_key_confirmed(&self.host_prefix, false);
-                        #[cfg(target_os = "android")]
-                        notify_android_needs_deploy();
                     }
                     _ => {
                         log::error!("unknown RegisterPkResponse");
@@ -661,24 +761,51 @@ impl RendezvousMediator {
     }
 
     pub async fn start_tcp(server: ServerPtr, host: String) -> ResultType<()> {
+        Self::start_tcp_with_profile(server, host, None, None).await
+    }
+
+    async fn start_tcp_with_profile(
+        server: ServerPtr,
+        host: String,
+        profile: Option<crate::server_profiles::ServerProfile>,
+        secondary_stop: Option<Arc<AtomicBool>>,
+    ) -> ResultType<()> {
+        let is_secondary = profile.is_some();
         let host = check_port(&host, RENDEZVOUS_PORT);
-        log::info!("start tcp: {}", hbb_common::websocket::check_ws(&host));
+        log::info!(
+            "start tcp{}: {}",
+            if is_secondary { " (secondary)" } else { "" },
+            hbb_common::websocket::check_ws(&host)
+        );
         let mut conn = connect_tcp(host.clone(), CONNECT_TIMEOUT).await?;
-        let key = crate::get_key(true).await;
+        let key = match &profile {
+            Some(p) => p.key.trim().to_owned(),
+            None => crate::get_key(true).await,
+        };
         crate::secure_tcp(&mut conn, &key).await?;
         let mut rz = Self {
             addr: conn.local_addr().into_target_addr()?,
             host: host.clone(),
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
+            is_secondary,
+            secondary_key_confirmed: false,
+            profile_key: profile.as_ref().map(|p| p.key.trim().to_owned()),
+            profile_relay_server: profile.as_ref().map(|p| p.relay_server.trim().to_owned()),
+            secondary_stop,
         };
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
         let mut last_register_sent: Option<Instant> = None;
         let mut last_recv_msg = Instant::now();
         // we won't support connecting to multiple rendzvous servers any more, so we can use a global variable here.
-        Config::set_host_key_confirmed(&rz.host_prefix, false);
+        if !is_secondary {
+            Config::set_host_key_confirmed(&rz.host_prefix, false);
+        }
         loop {
             let mut update_latency = || {
+                if is_secondary {
+                    return;
+                }
                 let latency = last_register_sent
                     .map(|x| x.elapsed().as_micros() as i64)
                     .unwrap_or(0);
@@ -699,15 +826,19 @@ impl RendezvousMediator {
                     rz.handle_resp(msg.union, Sink::Stream(&mut conn), &server, &mut update_latency).await?
                 }
                 _ = timer.tick() => {
-                    if SHOULD_EXIT.load(Ordering::SeqCst) {
+                    if rz.should_stop() {
                         break;
                     }
                     // https://www.emqx.com/en/blog/mqtt-keep-alive
                     if last_recv_msg.elapsed().as_millis() as u64 > rz.keep_alive as u64 * 3 / 2 {
                         bail!("Rendezvous connection is timeout");
                     }
-                    if (!Config::get_key_confirmed() ||
-                        !Config::get_host_key_confirmed(&rz.host_prefix)) &&
+                    let needs_register_pk = if is_secondary {
+                        !rz.secondary_key_confirmed
+                    } else {
+                        !Config::get_key_confirmed() || !Config::get_host_key_confirmed(&rz.host_prefix)
+                    };
+                    if needs_register_pk &&
                         last_register_sent.map(|x| x.elapsed().as_millis() as i64).unwrap_or(REG_INTERVAL) >= REG_INTERVAL {
                         rz.register_pk(Sink::Stream(&mut conn)).await?;
                         last_register_sent = Some(Instant::now());
@@ -719,16 +850,33 @@ impl RendezvousMediator {
     }
 
     pub async fn start(server: ServerPtr, host: String) -> ResultType<()> {
-        log::info!("start rendezvous mediator of {}", host);
+        Self::start_with_profile(server, host, None, None).await
+    }
+
+    async fn start_with_profile(
+        server: ServerPtr,
+        host: String,
+        profile: Option<crate::server_profiles::ServerProfile>,
+        secondary_stop: Option<Arc<AtomicBool>>,
+    ) -> ResultType<()> {
+        log::info!(
+            "start rendezvous mediator of {}{}",
+            host,
+            if profile.is_some() {
+                " (secondary)"
+            } else {
+                ""
+            }
+        );
         //If the investment agent type is http or https, then tcp forwarding is enabled.
         if (cfg!(debug_assertions) && option_env!("TEST_TCP").is_some())
             || Config::is_proxy()
             || use_ws()
             || crate::is_udp_disabled()
         {
-            Self::start_tcp(server, host).await
+            Self::start_tcp_with_profile(server, host, profile, secondary_stop).await
         } else {
-            Self::start_udp(server, host).await
+            Self::start_udp_with_profile(server, host, profile, secondary_stop).await
         }
     }
 
@@ -792,7 +940,7 @@ impl RendezvousMediator {
         // controller falls back to its other transports.
         let mut webrtc_sdp_answer = webrtc_sdp_answer;
         if !webrtc_sdp_answer.is_empty() {
-            let key = crate::get_key(true).await;
+            let key = self.server_key().await;
             if let Err(err) = crate::secure_tcp_required(&mut socket, &key).await {
                 log::warn!("relaying without the WebRTC answer, it cannot be encrypted: {err}");
                 webrtc_sdp_answer = String::new();
@@ -815,7 +963,7 @@ impl RendezvousMediator {
         }
         msg_out.set_relay_response(rr);
         socket.send(&msg_out).await?;
-        crate::create_relay_connection(
+        crate::create_relay_connection_with_key(
             server,
             relay_server,
             uuid,
@@ -823,6 +971,7 @@ impl RendezvousMediator {
             secure,
             is_ipv4(&self.addr),
             meta,
+            self.profile_key.clone(),
         )
         .await;
         Ok(())
@@ -999,6 +1148,7 @@ impl RendezvousMediator {
             let host = self.host.clone();
             let socket_addr = return_route.clone();
             let session_key_for_ice = session_key.clone();
+            let profile_key = self.profile_key.clone();
             tokio::spawn(async move {
                 // Candidates ride a dedicated TCP connection to the rendezvous server, like
                 // the answer, NOT the mediator channel: that channel is UDP in the default
@@ -1008,7 +1158,10 @@ impl RendezvousMediator {
                 // trickle, and TCP reliability replaces the old 400ms duplicate re-send
                 // (the controller keeps its own re-send for the server->peer UDP downlink).
                 let mut conn = None;
-                let key = crate::get_key(true).await;
+                let key = match profile_key {
+                    Some(k) => k,
+                    None => crate::get_key(true).await,
+                };
                 while let Some(candidate) = local_ice_rx.recv().await {
                     let mut msg = Message::new();
                     msg.set_ice_candidate(IceCandidate {
@@ -1238,7 +1391,7 @@ impl RendezvousMediator {
             let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
             // The answer goes out only on a channel that is actually encrypted; otherwise this
             // WebRTC attempt is abandoned and the controller falls back to its other transports.
-            crate::secure_tcp_required(&mut socket, &crate::get_key(true).await).await?;
+            crate::secure_tcp_required(&mut socket, &self.server_key().await).await?;
             socket.send(&msg_out).await?;
             return Ok(());
         }
@@ -1326,16 +1479,18 @@ impl RendezvousMediator {
         // already told us we're not in its db; sending more often than every
         // DEPLOY_RETRY_INTERVAL ms is wasted traffic until the operator runs
         // `rustdesk --deploy --token <api_token>`.
-        if NEEDS_DEPLOY.load(Ordering::SeqCst) {
-            let mut last = LAST_NOT_DEPLOYED_REGISTER.lock().await;
-            if let Some(t) = *last {
-                if (t.elapsed().as_millis() as i64) < DEPLOY_RETRY_INTERVAL {
-                    return Ok(());
+        if !self.is_secondary {
+            if NEEDS_DEPLOY.load(Ordering::SeqCst) {
+                let mut last = LAST_NOT_DEPLOYED_REGISTER.lock().await;
+                if let Some(t) = *last {
+                    if (t.elapsed().as_millis() as i64) < DEPLOY_RETRY_INTERVAL {
+                        return Ok(());
+                    }
                 }
+                *last = Some(Instant::now());
+            } else {
+                *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
             }
-            *last = Some(Instant::now());
-        } else {
-            *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
         }
         let mut msg_out = Message::new();
         let pk = Config::get_key_pair().1;
@@ -1349,7 +1504,9 @@ impl RendezvousMediator {
             ..Default::default()
         });
         socket.send(&msg_out).await?;
-        SENT_REGISTER_PK.store(true, Ordering::SeqCst);
+        if !self.is_secondary {
+            SENT_REGISTER_PK.store(true, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -1369,17 +1526,27 @@ impl RendezvousMediator {
     }
 
     async fn register_peer(&mut self, socket: Sink<'_>) -> ResultType<()> {
-        let solving = SOLVING_PK_MISMATCH.lock().await;
-        if !(solving.is_empty() || *solving == self.host) {
-            return Ok(());
-        }
-        drop(solving);
-        if !Config::get_key_confirmed() || !Config::get_host_key_confirmed(&self.host_prefix) {
-            log::info!(
-                "register_pk of {} due to key not confirmed",
-                self.host_prefix
-            );
-            return self.register_pk(socket).await;
+        if self.is_secondary {
+            if !self.secondary_key_confirmed {
+                log::info!(
+                    "register_pk of secondary {} due to key not confirmed",
+                    self.host
+                );
+                return self.register_pk(socket).await;
+            }
+        } else {
+            let solving = SOLVING_PK_MISMATCH.lock().await;
+            if !(solving.is_empty() || *solving == self.host) {
+                return Ok(());
+            }
+            drop(solving);
+            if !Config::get_key_confirmed() || !Config::get_host_key_confirmed(&self.host_prefix) {
+                log::info!(
+                    "register_pk of {} due to key not confirmed",
+                    self.host_prefix
+                );
+                return self.register_pk(socket).await;
+            }
         }
         let id = Config::get_id();
         log::trace!(
@@ -1399,7 +1566,11 @@ impl RendezvousMediator {
     }
 
     fn get_relay_server(&self, provided_by_rendezvous_server: String) -> String {
-        let mut relay_server = Config::get_option("relay-server");
+        let mut relay_server = if let Some(profile_relay) = &self.profile_relay_server {
+            profile_relay.clone()
+        } else {
+            Config::get_option("relay-server")
+        };
         if relay_server.is_empty() {
             relay_server = provided_by_rendezvous_server;
         }
@@ -1868,6 +2039,11 @@ mod tests {
             host: host.to_string(),
             host_prefix: String::new(),
             keep_alive: 0,
+            is_secondary: false,
+            secondary_key_confirmed: false,
+            profile_key: None,
+            profile_relay_server: None,
+            secondary_stop: None,
         };
         let msg_punch = PunchHoleSent {
             webrtc_sdp_answer: "answer".to_owned(),
@@ -1934,6 +2110,11 @@ mod tests {
             host: host.to_string(),
             host_prefix: String::new(),
             keep_alive: 0,
+            is_secondary: false,
+            secondary_key_confirmed: false,
+            profile_key: None,
+            profile_relay_server: None,
+            secondary_stop: None,
         };
         let now = Instant::now();
         super::remember_reported_relay("reported-relay.example", now);
