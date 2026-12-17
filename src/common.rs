@@ -1148,7 +1148,11 @@ pub(crate) fn url_has_explicit_port(raw_url: &str) -> bool {
 
 pub(crate) fn display_version_from_release_id(release_id: &str) -> ResultType<String> {
     let display_version = release_id.strip_prefix('v').unwrap_or(release_id);
-    let segments = display_version.split('.').collect::<Vec<_>>();
+    let (base_version, custom_patch) = match display_version.split_once('-') {
+        Some((base, suffix)) => (base, Some(suffix)),
+        None => (display_version, None),
+    };
+    let segments = base_version.split('.').collect::<Vec<_>>();
     if segments.len() != 3
         || segments.iter().any(|segment| {
             segment.is_empty()
@@ -1157,6 +1161,11 @@ pub(crate) fn display_version_from_release_id(release_id: &str) -> ResultType<St
         })
     {
         bail!("Release id is not a stable display version: {}", release_id);
+    }
+    if let Some(suffix) = custom_patch {
+        if suffix.len() != 1 || !matches!(suffix.as_bytes()[0], b'1'..=b'9') {
+            bail!("Release id is not a stable display version: {}", release_id);
+        }
     }
     if get_version_number(display_version) <= 0 {
         bail!("Release id has invalid display version: {}", release_id);
@@ -3152,6 +3161,12 @@ mod tests {
 
         assert_eq!(release_id_from_update_url(update_url).unwrap(), "v1.4.6");
         assert_eq!(display_version_from_release_id("v1.4.6").unwrap(), "1.4.6");
+        assert_eq!(
+            display_version_from_release_id("v1.5.5-1").unwrap(),
+            "1.5.5-1"
+        );
+        assert!(get_version_number("1.5.5-1") > get_version_number("1.5.5"));
+        assert!(get_version_number("1.5.6") > get_version_number("1.5.5-9"));
         assert_eq!(
             release_id_from_update_url(&format!("{update_url}/")).unwrap(),
             "v1.4.6"

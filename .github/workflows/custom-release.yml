@@ -4,11 +4,13 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-[1-9]'
       - '[0-9]+.[0-9]+.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+-[1-9]'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.5.5 or 1.5.5; leave empty to use Cargo.toml version)'
+        description: 'Release tag (e.g. v1.5.5-1 or v1.5.5; leave empty to use Cargo.toml version)'
         required: false
         default: ''
   workflow_call:
@@ -76,8 +78,8 @@ jobs:
               tag = f"v{cargo_ver}"
 
           version = tag[1:] if tag.startswith("v") else tag
-          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-              raise SystemExit(f"Release tag must be X.Y.Z or vX.Y.Z, got: {tag}")
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[1-9])?", version):
+              raise SystemExit(f"Release tag must be X.Y.Z or X.Y.Z-N (N=1..9), got: {tag}")
 
           wf = Path(".github/workflows/flutter-build.yml").read_text(encoding="utf-8")
           def extract_env(key, default):
@@ -193,7 +195,9 @@ jobs:
               lock.write_text(re.sub(r'(name\s*=\s*"rustdesk"\r?\nversion\s*=\s*")([^"]+)(")', rf'\g<1>{ver}\3', lock.read_text(encoding="utf-8"), count=1), encoding="utf-8")
           pub = Path("flutter/pubspec.yaml")
           if pub.exists():
-              pub.write_text(re.sub(r'^(version:\s*)([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?', rf'\g<1>{ver}+1', pub.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
+              mv = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([1-9]))?", ver)
+              build_code = (int(mv.group(1))*10000 + int(mv.group(2))*1000 + int(mv.group(3))*10 + int(mv.group(4) or 0)) if mv else 1
+              pub.write_text(re.sub(r'^(version:\s*)([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)(\+[0-9]+)?', rf'\g<1>{ver}+{build_code}', pub.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
           PY
 
       - name: Restore bridge files
@@ -353,7 +357,7 @@ jobs:
       - name: Build MSI installer
         run: |
           pushd ./res/msi
-          python preprocess.py --arp -d ../../rustdesk
+          python preprocess.py --arp -v "${{ env.VERSION }}" -d ../../rustdesk
           nuget restore msi.sln
           msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
           $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
@@ -433,7 +437,9 @@ jobs:
               lock.write_text(re.sub(r'(name\s*=\s*"rustdesk"\r?\nversion\s*=\s*")([^"]+)(")', rf'\g<1>{ver}\3', lock.read_text(encoding="utf-8"), count=1), encoding="utf-8")
           pub = Path("flutter/pubspec.yaml")
           if pub.exists():
-              pub.write_text(re.sub(r'^(version:\s*)([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?', rf'\g<1>{ver}+1', pub.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
+              mv = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([1-9]))?", ver)
+              build_code = (int(mv.group(1))*10000 + int(mv.group(2))*1000 + int(mv.group(3))*10 + int(mv.group(4) or 0)) if mv else 1
+              pub.write_text(re.sub(r'^(version:\s*)([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)(\+[0-9]+)?', rf'\g<1>{ver}+{build_code}', pub.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
           PY
 
       - name: Import macOS codesign cert (optional)
@@ -638,7 +644,9 @@ jobs:
               lock.write_text(re.sub(r'(name\s*=\s*"rustdesk"\r?\nversion\s*=\s*")([^"]+)(")', rf'\g<1>{ver}\3', lock.read_text(encoding="utf-8"), count=1), encoding="utf-8")
           pub = Path("flutter/pubspec.yaml")
           if pub.exists():
-              pub.write_text(re.sub(r'^(version:\s*)([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?', rf'\g<1>{ver}+1', pub.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
+              mv = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([1-9]))?", ver)
+              build_code = (int(mv.group(1))*10000 + int(mv.group(2))*1000 + int(mv.group(3))*10 + int(mv.group(4) or 0)) if mv else 1
+              pub.write_text(re.sub(r'^(version:\s*)([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)(\+[0-9]+)?', rf'\g<1>{ver}+{build_code}', pub.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
           PY
 
       - name: Install Flutter
@@ -814,10 +822,22 @@ jobs:
               lock.write_text(re.sub(r'(name\s*=\s*"rustdesk"\r?\nversion\s*=\s*")([^"]+)(")', rf'\g<1>{ver}\3', lock.read_text(encoding="utf-8"), count=1), encoding="utf-8")
           pub = Path("flutter/pubspec.yaml")
           if pub.exists():
-              pub.write_text(re.sub(r'^(version:\s*)([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?', rf'\g<1>{ver}+1', pub.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
+              mv = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([1-9]))?", ver)
+              build_code = (int(mv.group(1))*10000 + int(mv.group(2))*1000 + int(mv.group(3))*10 + int(mv.group(4) or 0)) if mv else 1
+              pub.write_text(re.sub(r'^(version:\s*)([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)(\+[0-9]+)?', rf'\g<1>{ver}+{build_code}', pub.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
           servers = os.environ.get("CUSTOM_SERVERS_JSON", "").strip()
           if servers:
               Path("custom_servers.json").write_text(servers, encoding="utf-8")
+          base_ver, rel_ver = (ver.split("-", 1) + ["0"])[:2]
+          rpm_spec = Path("res/rpm-flutter.spec")
+          if rpm_spec.exists():
+              txt = rpm_spec.read_text(encoding="utf-8")
+              txt = re.sub(r'^(Version:\s*).*$', rf'\g<1>{base_ver}', txt, count=1, flags=re.M)
+              txt = re.sub(r'^(Release:\s*).*$', rf'\g<1>{rel_ver}', txt, count=1, flags=re.M)
+              rpm_spec.write_text(txt, encoding="utf-8")
+          appimg = Path("appimage/AppImageBuilder-x86_64.yml")
+          if appimg.exists():
+              appimg.write_text(re.sub(r'^(\s+version:\s*).*$', rf'\g<1>{ver}', appimg.read_text(encoding="utf-8"), count=1, flags=re.M), encoding="utf-8")
           PY
 
       - name: Set Swap Space

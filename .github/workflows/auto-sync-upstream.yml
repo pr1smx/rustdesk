@@ -122,17 +122,17 @@ jobs:
             exit 0
           fi
 
-          TAG="v${VERSION}"
-          if git rev-parse "$TAG" >/dev/null 2>&1 || git rev-parse "$VERSION" >/dev/null 2>&1; then
-            # Version did not change (e.g. syncing upstream/master commits between releases).
-            # Bump patch segment so auto-update clients detect a strictly newer semver version.
-            IFS='.' read -r MAJ MIN PAT <<< "$VERSION"
-            NEXT_PAT=$((PAT + 1))
-            while git rev-parse "v${MAJ}.${MIN}.${NEXT_PAT}" >/dev/null 2>&1; do
-              NEXT_PAT=$((NEXT_PAT + 1))
-            done
-            TAG="v${MAJ}.${MIN}.${NEXT_PAT}"
-          fi
+          BASE_VER="${VERSION%%-*}"
+          PATCH=1
+          TAG="v${BASE_VER}-${PATCH}"
+          while git rev-parse "$TAG" >/dev/null 2>&1 || git rev-parse "${BASE_VER}-${PATCH}" >/dev/null 2>&1; do
+            PATCH=$((PATCH + 1))
+            if [ "$PATCH" -gt 9 ]; then
+              echo "::error::Custom patch suffix exceeded 9 for upstream ${BASE_VER}"
+              exit 1
+            fi
+            TAG="v${BASE_VER}-${PATCH}"
+          done
 
           git tag -a "$TAG" -m "Auto sync upstream ${TARGET_LABEL}"
           git push origin "$TAG"

@@ -21,13 +21,17 @@ def validate_release(release_id, version):
         )
     ):
         raise ValueError(f"invalid release id: {release_id}")
-    match = re.fullmatch(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)", release_id)
+    match = re.fullmatch(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([1-9]))?", release_id)
     if not match:
         return
-    segments = [int(part) for part in match.groups()]
+    base_parts = match.groups()[:3]
+    patch_part = match.group(4)
+    segments = [int(part) for part in base_parts]
     if any(part > 65535 for part in segments) or not any(segments):
         raise ValueError(f"invalid release version: {release_id}")
-    display_version = ".".join(match.groups())
+    display_version = ".".join(base_parts)
+    if patch_part:
+        display_version = f"{display_version}-{patch_part}"
     if display_version != version:
         raise ValueError(
             f"release id {release_id} maps to {display_version}, not {version}"
