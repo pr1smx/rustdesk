@@ -559,6 +559,21 @@ jobs:
               ./flutter/build/macos/Build/Products/Release/RustDesk.app \
               ${{ secrets.MACOS_CODESIGN_IDENTITY }} \
               ./flutter/macos/Runner/Release.entitlements
+          else
+            # build.py copies Contents/MacOS/service after flutter build macos, which breaks Xcode's
+            # bundle seal, and Xcode's ad-hoc + Hardened Runtime signature triggers dyld Library
+            # Validation errors against FlutterMacOS.framework. Re-sign the full bundle ad-hoc
+            # without Hardened Runtime so the DMG launches cleanly out of the box.
+            bash ./.github/scripts/sign-macos-app.sh \
+              ./flutter/build/macos/Build/Products/Release/RustDesk.app \
+              - \
+              ./flutter/macos/Runner/Release.entitlements
+          fi
+          reported_version="$(./flutter/build/macos/Build/Products/Release/RustDesk.app/Contents/MacOS/RustDesk --version)"
+          echo "Reported macOS version: $reported_version"
+          if [ "$reported_version" != "$VERSION" ]; then
+            echo "::error::RustDesk reports version '$reported_version', expected '$VERSION'"
+            exit 1
           fi
           create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 "rustdesk-${VERSION}-${{ matrix.job.arch }}.dmg" ./flutter/build/macos/Build/Products/Release/RustDesk.app
 
